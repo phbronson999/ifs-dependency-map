@@ -78,6 +78,9 @@ pub struct ParsedEntity {
     pub view: Option<(String, usize)>,
     /// `DB_IMPLEMENTATION`, e.g. `abstract` (no generated table) or `micro-cache-array`.
     pub implementation: Option<String>,
+    /// State machine events (`STATES/STATE/TRANSITIONS/TRANSITION/EVENT`) and their lines, once
+    /// each. IFS generates a `<Event>__` procedure for each into the LU's package.
+    pub events: Vec<(String, usize)>,
 }
 
 const CODEGEN: &str = "ENTITY/CODE_GENERATION_PROPERTIES/CODE_GENERATION_PROPERTIES/";
@@ -133,6 +136,11 @@ pub fn parse(text: &str) -> ParsedEntity {
             "ENTITY/NAME" => out.name = Some((value, line)),
             "ENTITY/COMPONENT" => out.component = Some(value.to_ascii_uppercase()),
             "ENTITY/LAYER" => out.layer = Some(value),
+            "ENTITY/STATES/STATE/TRANSITIONS/TRANSITION/EVENT" => {
+                if !out.events.iter().any(|(e, _)| *e == value) {
+                    out.events.push((value, line));
+                }
+            }
             "ENTITY/ATTRIBUTES/ATTRIBUTE/NAME" => {
                 if let Some(a) = out.attributes.last_mut() {
                     a.name = value;
