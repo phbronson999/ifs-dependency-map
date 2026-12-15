@@ -400,3 +400,7 @@ mod tests {
         assert_eq!(p.tables[1].types, [("ORDER_NO".to_string(), "VARCHAR2(12)".to_string())]);
     }
 }
+
+crate::codec_struct!(ViewDef { name, line, modifier, reads, calls, columns, items, from });
+crate::codec_struct!(TableDef { name, line, temporary, columns, types });
+crate::codec_struct!(ParsedDb { layer, views, tables });

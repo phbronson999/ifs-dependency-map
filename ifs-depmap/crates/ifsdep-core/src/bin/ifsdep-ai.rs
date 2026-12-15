@@ -1,22 +1,30 @@
 //! `ifsdep-ai`: IFS Dependency Map for AI coding assistants (see `ai.rs`).
 //!
 //! `ifsdep-ai init --core <dir> --cust <dir> [--prev-core <dir>] [--workspace <dir>]` writes the
-//! AI index and the `ifs-codebase` skill into a workspace. Only this command writes them.
+//! AI index and the `ifs-codebase` skill into a workspace, and keeps Core's parsed files next to
+//! the index (`ifsdep-ai.core`). `ifsdep-ai update` rebuilds an index after Cust code changed:
+//! it re-reads only Cust and takes Core from that cache. Only these two commands write.
 //! `ifsdep-ai find | callers | callees | impact | unit | trace <name>`, `ifsdep-ai findings` and
 //! `ifsdep-ai status` answer questions from the AI index.
 
-use ifsdep_core::{ai, index, IndexOptions};
+use ifsdep_core::build::{read_root, try_index_with, RootFiles};
+use ifsdep_core::model::Layer;
+use ifsdep_core::{ai, IndexOptions};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
   ifsdep-ai init --core <dir> [--cust <dir>] [--prev-core <dir>] [--workspace <dir>]
+  ifsdep-ai update [--index <file>]
   ifsdep-ai find|callers|callees|impact|unit|trace <name> [--depth N] [--limit N] [--index <file>]
   ifsdep-ai findings [--file <part of path>] [--unit <name>] [--rule <RULE>] [--cust] [--limit N] [--index <file>]
   ifsdep-ai status [--index <file>]
 
 init writes ifsdep-ai.idx and .claude/skills/ifs-codebase/SKILL.md into the workspace
-(the current folder unless --workspace is given), for Claude Code sessions started there.";
+(the current folder unless --workspace is given), for Claude Code sessions started there.
+update rebuilds an index from the same folders after Cust code changed, re-reading only Cust:
+Core comes from the cache init keeps next to the index. If Core changed (status says so),
+run init again.";
 
 const QUERIES: &[&str] = &["find", "callers", "callees", "impact", "unit", "trace", "findings", "status"];
 
@@ -63,31 +71,99 @@ fn init(args: Vec<String>) -> ExitCode {
         }
     }
 
-    eprintln!("indexing (about half a minute on a full Core)…");
-    let idx = index(&IndexOptions { core: core.as_deref(), cust: cust.as_deref(), prev_core: prev_core.as_deref(), ..Default::default() });
+    eprintln!("indexing (about 15 seconds on a full Core)…");
+    build(core, cust, prev_core, &workspace, None)
+}
+
+/// Indexes, writes the index and skill into `workspace`, and keeps Core's parsed files there.
+/// `cached` is Core already read (from the cache, for `update`).
+fn build(core: Option<PathBuf>, cust: Option<PathBuf>, prev_core: Option<PathBuf>, workspace: &Path, cached: Option<RootFiles>) -> ExitCode {
+    let start = std::time::Instant::now();
+    let from_cache = cached.is_some();
+    let core_files = match (cached, &core) {
+        (Some(c), _) => Some(c),
+        (None, Some(c)) if c.is_dir() => read_root(c, None, None, Layer::Core).ok(),
+        _ => None,
+    };
+    let cache_bytes = core_files.as_ref().filter(|_| !from_cache).map(RootFiles::encode);
+    let opts = IndexOptions { core: core.as_deref(), cust: cust.as_deref(), prev_core: prev_core.as_deref(), ..Default::default() };
+    let Ok(idx) = try_index_with(&opts, core_files) else {
+        eprintln!("indexing was cancelled");
+        return ExitCode::FAILURE;
+    };
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ifsdep-ai"));
-    let w = match ai::init(&idx, prev_core.as_deref(), &workspace, &exe) {
+    let w = match ai::init(&idx, prev_core.as_deref(), workspace, &exe) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     };
+    let cache = workspace.join(ai::CORE_CACHE);
+    if let Some(bytes) = cache_bytes {
+        if let Err(e) = ai::write_replacing(&cache, &bytes) {
+            eprintln!("note: {e}; `ifsdep-ai update` will read Core again");
+        }
+    }
 
     println!(
-        "{} files, {} units, {} objects, {} links, {} findings in {} ms",
+        "{} files, {} units, {} objects, {} links, {} findings in {} ms{}",
         idx.stats.files,
         idx.stats.units,
         idx.stats.objects,
         idx.stats.edges,
         idx.findings.len(),
-        idx.stats.millis
+        start.elapsed().as_millis(),
+        if from_cache { " (Core from the cache)" } else { "" }
     );
     println!("wrote {} ({:.1} MB)", w.index.display(), w.index_bytes as f64 / 1e6);
     println!("wrote {}", w.skill.display());
     println!("Claude Code sessions started in {} now pick up the ifs-codebase skill.", workspace.display());
-    println!("Run this again to refresh both after the code changes.");
+    println!("Run `ifsdep-ai update` after Cust code changes, or this again after Core changes.");
+    // The process ends here: freeing the index would only add time.
+    std::mem::forget(idx);
     ExitCode::SUCCESS
+}
+
+fn update(args: Vec<String>) -> ExitCode {
+    let mut index_path = None;
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--index" => index_path = it.next().map(PathBuf::from),
+            _ => {
+                eprintln!("unknown argument: {a}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let Some(path) = ai::locate(index_path.as_deref()) else {
+        eprintln!("no {} here or in any folder above; build one with `ifsdep-ai init --core <dir> --cust <dir>`, or pass --index", ai::FILE_NAME);
+        return ExitCode::from(2);
+    };
+    if path.file_name().and_then(|n| n.to_str()) != Some(ai::FILE_NAME) {
+        eprintln!("update rewrites {} in its folder, so --index must name a file called {}", path.display(), ai::FILE_NAME);
+        return ExitCode::from(2);
+    }
+    let (core, cust, prev_core) = match ai::roots_of(&path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let workspace = std::path::absolute(&path).unwrap_or(path.clone()).parent().map(Path::to_path_buf).unwrap_or_default();
+    let cached = core.as_ref().and_then(|c| {
+        let cache = workspace.join(ai::CORE_CACHE);
+        match std::fs::read(&cache).map_err(|e| e.to_string()).and_then(|b| RootFiles::decode(&b, c)) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                eprintln!("reading Core again ({}: {e})", cache.display());
+                None
+            }
+        }
+    });
+    build(core, cust, prev_core, &workspace, cached)
 }
 
 fn query(cmd: &str, args: Vec<String>) -> ExitCode {
@@ -176,6 +252,7 @@ fn main() -> ExitCode {
     let cmd = args.next().unwrap_or_default();
     match cmd.as_str() {
         "init" => init(args.collect()),
+        "update" => update(args.collect()),
         c if QUERIES.contains(&c) => query(c, args.collect()),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");

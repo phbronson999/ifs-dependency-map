@@ -858,3 +858,28 @@ END B;
         assert_eq!(lines, [("Get_Alternates___", 8)]);
     }
 }
+
+impl crate::codec::Codec for Method {
+    fn enc(&self, w: &mut Vec<u8>) {
+        (self.kind == "function").enc(w);
+        self.name.enc(w);
+        self.line.enc(w);
+        self.modifier.enc(w);
+        self.dynamic.enc(w);
+        self.dynamic_all.enc(w);
+    }
+    fn dec(r: &mut crate::codec::Reader) -> Result<Self, String> {
+        use crate::codec::Codec;
+        Ok(Method {
+            kind: if bool::dec(r)? { "function" } else { "procedure" },
+            name: Codec::dec(r)?,
+            line: Codec::dec(r)?,
+            modifier: Codec::dec(r)?,
+            dynamic: Codec::dec(r)?,
+            dynamic_all: Codec::dec(r)?,
+        })
+    }
+}
+crate::codec_struct!(Call { package, method, line, in_method, guard, guards });
+crate::codec_struct!(Read { relation, line, in_method });
+crate::codec_struct!(ParsedPlsql { component, layer, methods, calls, reads });

@@ -452,3 +452,6 @@ mod tests {
         assert_eq!(cols("VIEW v IS SELECT NVL(x, 0) FROM a_tab;"), None);
     }
 }
+
+crate::codec_struct!(FromItem { name, alias, line });
+crate::codec_struct!(SelectItem { name, expr, line });
