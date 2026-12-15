@@ -574,3 +574,9 @@ layer Core;
         assert_eq!(names, [("A", 4), ("InventoryList", 13)], "the list after the commented-out braces is still top level");
     }
 }
+
+crate::codec_enum!(RefKind { Reference, Array, Enumeration, Call, Reads, Operation });
+crate::codec_struct!(Include { name, line, dynamic });
+crate::codec_struct!(Ref { kind, name, target, line, dynamic });
+crate::codec_struct!(Decl { kind, name, line, modifier, inherited, section, target, dynamic, refs });
+crate::codec_struct!(ParsedMarble { header_kind, name, header_line, component, layer, projection, includes, decls });

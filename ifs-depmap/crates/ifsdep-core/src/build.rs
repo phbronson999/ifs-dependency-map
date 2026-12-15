@@ -40,6 +40,160 @@ enum Parsed {
     Entity(entity::ParsedEntity),
 }
 
+impl crate::codec::Codec for Parsed {
+    fn enc(&self, w: &mut Vec<u8>) {
+        match self {
+            Parsed::Marble(p) => {
+                0usize.enc(w);
+                p.enc(w);
+            }
+            Parsed::Plsql(p) => {
+                1usize.enc(w);
+                p.enc(w);
+            }
+            Parsed::Deploy(p) => {
+                2usize.enc(w);
+                p.enc(w);
+            }
+            Parsed::Db(p) => {
+                3usize.enc(w);
+                p.enc(w);
+            }
+            Parsed::Entity(p) => {
+                4usize.enc(w);
+                p.enc(w);
+            }
+        }
+    }
+    fn dec(r: &mut crate::codec::Reader) -> Result<Self, String> {
+        use crate::codec::Codec;
+        Ok(match usize::dec(r)? {
+            0 => Parsed::Marble(Codec::dec(r)?),
+            1 => Parsed::Plsql(Codec::dec(r)?),
+            2 => Parsed::Deploy(Codec::dec(r)?),
+            3 => Parsed::Db(Codec::dec(r)?),
+            4 => Parsed::Entity(Codec::dec(r)?),
+            n => return Err(format!("bad parsed kind {n} in cache")),
+        })
+    }
+}
+
+/// One root's files as scanned, each with its parse result (the parsed file and its line
+/// count, or a note saying why it couldn't be read). Core doesn't change between edits of
+/// Cust code, so `ifsdep-ai` keeps Core's in a cache and re-indexes from it.
+pub struct RootFiles {
+    root: String,
+    files: Vec<scan::Scanned>,
+    results: Vec<Result<(Parsed, usize), String>>,
+    notes: Vec<String>,
+}
+
+/// Files per independently decoded chunk of a cache.
+const CACHE_CHUNK: usize = 1024;
+
+/// Identifies the build that wrote a cache: a cache is only read back by the same build.
+const CACHE_MAGIC: &str = concat!("ifsdep core cache ", env!("CARGO_PKG_VERSION"), " 1");
+
+impl RootFiles {
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        use crate::codec::Codec;
+        let mut w = Vec::new();
+        CACHE_MAGIC.to_string().enc(&mut w);
+        self.root.enc(&mut w);
+        self.notes.enc(&mut w);
+        self.files.enc(&mut w);
+        // In chunks, each with its length, so `decode` can read them on every core.
+        let chunks: Vec<&[Result<(Parsed, usize), String>]> = self.results.chunks(CACHE_CHUNK).collect();
+        chunks.len().enc(&mut w);
+        for c in chunks {
+            let mut b = Vec::new();
+            c.len().enc(&mut b);
+            for r in c {
+                r.enc(&mut b);
+            }
+            b.len().enc(&mut w);
+            w.extend_from_slice(&b);
+        }
+        w
+    }
+
+    /// Reads a cache written by `encode`. Fails for a cache from another build or another root.
+    pub fn decode(bytes: &[u8], root: &Path) -> Result<RootFiles, String> {
+        use crate::codec::{Codec, Reader};
+        let mut r = Reader::new(bytes);
+        let magic = String::dec(&mut r).unwrap_or_default();
+        if magic != CACHE_MAGIC {
+            return Err("the Core cache was written by another version".into());
+        }
+        let cached_root = String::dec(&mut r)?;
+        if cached_root != root.display().to_string() {
+            return Err(format!("the Core cache is for {cached_root}"));
+        }
+        let notes = Codec::dec(&mut r)?;
+        let files: Vec<scan::Scanned> = Codec::dec(&mut r)?;
+        let n: usize = Codec::dec(&mut r)?;
+        let mut chunks = Vec::with_capacity(n.min(bytes.len()));
+        for _ in 0..n {
+            let len: usize = Codec::dec(&mut r)?;
+            chunks.push(r.take_bytes(len)?);
+        }
+        let decoded = crate::par::map(&chunks, &|| true, &|_, c| -> Result<Vec<ReadResult>, String> {
+            let mut cr = Reader::new(c);
+            let v = Codec::dec(&mut cr)?;
+            if cr.at_end() { Ok(v) } else { Err("the Core cache is damaged".into()) }
+        });
+        let mut results = Vec::with_capacity(files.len());
+        for d in decoded {
+            results.extend(d.ok_or("the Core cache is damaged")??);
+        }
+        if files.len() != results.len() || !r.at_end() {
+            return Err("the Core cache is damaged".into());
+        }
+        Ok(RootFiles { root: cached_root, files, results, notes })
+    }
+}
+
+/// Scans and parses one root (on every core).
+pub fn read_root(
+    root: &Path,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&(dyn Fn(&str, usize, usize) + Sync)>,
+    layer: Layer,
+) -> Result<RootFiles, Cancelled> {
+    let go = || !cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let report = |stage: &str, done: usize, total: usize| {
+        if let Some(p) = progress {
+            p(stage, done, total);
+        }
+    };
+    report(&format!("Finding {layer:?} files"), 0, 0);
+    let (files, notes) = scan::scan_root(root);
+    let (total, stage) = (files.len(), format!("Reading {layer:?} files"));
+    // Reading and parsing is most of the time on a full Core, and each file is independent:
+    // parse on every core; results stay in scan order so the index is the same.
+    let results = parse_all(&files, &go, &|n| {
+        if n % 250 == 0 || n == total {
+            report(&stage, n, total);
+        }
+    });
+    if !go() {
+        return Err(Cancelled);
+    }
+    Ok(RootFiles { root: root.display().to_string(), files, results, notes })
+}
+
 const ENTITY_LIKE: &[&str] = &["entity", "query", "virtual", "structure", "summary", "singleton"];
 
 /// Template methods that IFS generates from the .entity / .projection model, so an
@@ -74,6 +228,9 @@ fn strip_cust(stem: &str) -> &str {
 /// Reads and parses `files` on all cores. Each result is the parsed file and its line count,
 /// or a note saying why it couldn't be read. `go` is asked between files (false stops early:
 /// the caller checks for cancellation); `done` gets the number of files finished so far.
+/// One file's parse result and its line count, or why it couldn't be read.
+type ReadResult = Result<(Parsed, usize), String>;
+
 fn parse_all(files: &[scan::Scanned], go: &(dyn Fn() -> bool + Sync), done: &(dyn Fn(usize) + Sync)) -> Vec<Result<(Parsed, usize), String>> {
     use std::sync::atomic::AtomicUsize;
     let parse_one = |s: &scan::Scanned| -> Result<(Parsed, usize), String> {
@@ -106,6 +263,12 @@ pub fn index(opts: &IndexOptions) -> Index {
 }
 
 pub fn try_index(opts: &IndexOptions) -> Result<Index, Cancelled> {
+    try_index_with(opts, None)
+}
+
+/// As `try_index`, with Core's files already read (`core`, from `read_root` or a cache)
+/// instead of scanning `opts.core`.
+pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<Index, Cancelled> {
     // Checked between files and between stages: stopping takes at most one stage.
     let check = || if opts.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) { Err(Cancelled) } else { Ok(()) };
     let report = |stage: &str, done: usize, total: usize| {
@@ -123,24 +286,20 @@ pub fn try_index(opts: &IndexOptions) -> Result<Index, Cancelled> {
     let mut parsed: Vec<Parsed> = Vec::new();
 
     // 1. Scan and parse both roots.
+    let mut core = core;
     for (root, layer) in [(opts.core, Layer::Core), (opts.cust, Layer::Cust)] {
         let Some(root) = root else { continue };
-        if !root.is_dir() {
+        let given = if layer == Layer::Core { core.take() } else { None };
+        if given.is_none() && !root.is_dir() {
             idx.notes.push(format!("{layer:?} folder not found: {}", root.display()));
             continue;
         }
-        report(&format!("Finding {layer:?} files"), 0, 0);
-        let (files, notes) = scan::scan_root(root);
+        let RootFiles { files, results: read, notes, .. } = match given {
+            Some(g) => g,
+            None => read_root(root, opts.cancel, opts.progress, layer)?,
+        };
         idx.notes.extend(notes);
-        let (total, stage) = (files.len(), format!("Reading {layer:?} files"));
         idx.stamps.extend(files.iter().map(|s| crate::stamp::Stamp { path: s.abs.display().to_string(), size: s.size, modified: s.modified }));
-        // Reading and parsing is most of the time on a full Core, and each file is independent:
-        // parse on every core, then add the results in scan order so the index is the same.
-        let read = parse_all(&files, &|| check().is_ok(), &|n| {
-            if n % 250 == 0 || n == total {
-                report(&stage, n, total);
-            }
-        });
         check()?;
         for (s, r) in files.into_iter().zip(read) {
             let (p, lines) = match r {
@@ -1147,6 +1306,8 @@ pub fn try_index(opts: &IndexOptions) -> Result<Index, Cancelled> {
         f.id = format!("f{i}");
     }
     idx.findings = findings;
+    // Freeing every parsed file takes a moment on a full Core; nothing waits for it.
+    std::thread::spawn(move || drop(parsed));
 
     idx.stats.files = idx.files.len();
     idx.stats.units = idx.units.len();

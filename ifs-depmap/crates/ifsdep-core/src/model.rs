@@ -351,3 +351,6 @@ pub struct Index {
 pub fn id_index(id: &str) -> usize {
     id[1..].parse().unwrap_or(usize::MAX)
 }
+
+crate::codec_enum!(FileKind { Client, Projection, Fragment, Plsvc, Plsql, DeployIni, Entity, Views, Storage, Cre });
+crate::codec_enum!(Section { Client, Projection });

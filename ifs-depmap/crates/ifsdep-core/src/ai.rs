@@ -12,11 +12,44 @@ use crate::stamp::{self, Stamp};
 use crate::trace::{self, TraceStep};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const HEADER: &str = "ifsdep ai index 1";
 /// The file name `ifsdep-ai init` writes and the queries look for.
 pub const FILE_NAME: &str = "ifsdep-ai.idx";
+/// Core's parsed files, next to the index, so `ifsdep-ai update` doesn't read Core again.
+pub const CORE_CACHE: &str = "ifsdep-ai.core";
+
+/// An index's roots: (Core, Cust, Previous Core).
+pub type Roots = (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>);
+
+/// The roots an index was built from, from its first lines.
+pub fn roots_of(index: &Path) -> Result<Roots, String> {
+    use std::io::BufRead;
+    let f = std::fs::File::open(index).map_err(|e| format!("could not read {}: {e}", index.display()))?;
+    let mut lines = std::io::BufReader::new(f).lines();
+    if lines.next().and_then(Result::ok).as_deref() != Some(HEADER) {
+        return Err(format!("{} is not an AI index written by this version of ifsdep-ai; run `ifsdep-ai init` again", index.display()));
+    }
+    let (mut core, mut cust, mut prev) = (None, None, None);
+    for l in lines.map_while(Result::ok) {
+        let mut p = l.split('\t');
+        match p.next() {
+            Some("built") => continue,
+            Some("root") => {
+                let (name, root) = (p.next().map(unesc).unwrap_or_default(), p.next().map(unesc).map(PathBuf::from));
+                match name.as_str() {
+                    "Core" => core = root,
+                    "Cust" => cust = root,
+                    "Prev" => prev = root,
+                    _ => {}
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok((core, cust, prev))
+}
 
 // ------------------------------------------------------------------ writing
 
@@ -186,7 +219,7 @@ pub fn init(idx: &Index, prev_core: Option<&Path>, workspace: &Path, ifsdep: &Pa
     let built = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     let text = write(idx, prev_core.map(|p| p.display().to_string()).as_deref(), &stamps, built);
     let index = workspace.join(FILE_NAME);
-    std::fs::write(&index, &text).map_err(|e| format!("could not write {}: {e}", index.display()))?;
+    write_replacing(&index, text.as_bytes())?;
     let skill_path = workspace.join(".claude").join("skills").join("ifs-codebase").join("SKILL.md");
     let roots: Vec<(&str, &str)> = roots.iter().map(|(n, r)| (*n, r.as_str())).collect();
     let body = skill(&ifsdep.display().to_string(), &index.display().to_string(), &roots, built);
@@ -196,6 +229,24 @@ pub fn init(idx: &Index, prev_core: Option<&Path>, workspace: &Path, ifsdep: &Pa
         .and_then(|_| std::fs::write(&skill_path, body))
         .map_err(|e| format!("could not write {}: {e}", skill_path.display()))?;
     Ok(Written { index, index_bytes: text.len(), skill: skill_path })
+}
+
+/// Writes `path` through a temporary file, so a reader never sees half of it. Retries for a
+/// few seconds while a query has the old file open.
+pub fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension(format!("{}.new", path.extension().and_then(|e| e.to_str()).unwrap_or("")));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+    for attempt in 0..40 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(_) if attempt < 39 => std::thread::sleep(std::time::Duration::from_millis(250)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("could not replace {}: {e}", path.display()));
+            }
+        }
+    }
+    unreachable!()
 }
 
 /// The skill `ifsdep-ai init` installs, with this machine's paths filled in.

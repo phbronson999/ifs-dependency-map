@@ -64,3 +64,5 @@ pub fn scan_root(root: &Path) -> (Vec<Scanned>, Vec<String>) {
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     (out, notes)
 }
+
+crate::codec_struct!(Scanned { abs, rel, kind, path_component, size, modified });

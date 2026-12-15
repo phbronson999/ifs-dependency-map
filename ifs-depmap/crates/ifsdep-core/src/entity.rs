@@ -316,3 +316,8 @@ mod tests {
         assert!(a.uses[1].line > a.uses[0].line);
     }
 }
+
+crate::codec_struct!(Attribute { name, line, derived, enumeration, datatype, enumeration_name, length, public, exclude_get, key, implementation });
+crate::codec_struct!(UseDefinition { column, alias, line });
+crate::codec_struct!(Association { name, line, to_entity, on, uses });
+crate::codec_struct!(ParsedEntity { attributes, associations, name, component, layer, table, view, implementation, events });

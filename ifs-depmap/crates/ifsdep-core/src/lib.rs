@@ -13,6 +13,7 @@
 pub mod ai;
 pub mod analyze;
 pub mod build;
+pub mod codec;
 pub mod datatypes;
 pub mod db;
 pub mod deployini;

@@ -62,7 +62,7 @@ Use grep, or read the file, for:
 3. Before adding a Cust override, run `find` on the base: it may already be overridden.
 4. When a file is under discussion, `findings --file <name>` shows the problems already found there.
 5. The index is a snapshot. If `status` says files changed, line numbers may be off, so read the file itself.
-   The user refreshes the index by running `ifsdep-ai init` again. Don't rebuild it on your own.
+   The user refreshes the index by running `ifsdep-ai update` (or `init`) again. Don't rebuild it on your own.
 6. The index says where things are. Read the actual file before you make claims about the code
    or change it. If an answer and the file disagree, the file is right; tell the user, since
    that's an index error worth reporting.

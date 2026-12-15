@@ -48,3 +48,5 @@ mod tests {
         assert_eq!(d.connections[1], ("CALLC".into(), "DYNAMIC".into(), 9));
     }
 }
+
+crate::codec_struct!(DeployIni { component, description, connections });

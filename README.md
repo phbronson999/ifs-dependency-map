@@ -165,17 +165,26 @@ Use the path where you saved `ifsdep-ai.exe`. Leave out `--prev-core` if you are
 upgrading. This writes `C:\devstudio\ifsdep-ai.idx` and
 `C:\devstudio\.claude\skills\ifs-codebase\SKILL.md`, so start Claude Code in `C:\devstudio`.
 
-It indexes the folders (about half a minute on a full Core) and writes two things into
-the workspace (the current folder unless you pass `--workspace`):
+It indexes the folders (about 17 seconds on a full 25R1 Core plus Cust) and writes these
+into the workspace (the current folder unless you pass `--workspace`):
 
 - `ifsdep-ai.idx`, a compact copy of the index (about 90 MB for 25R1 Core plus Cust).
+- `ifsdep-ai.core`, Core's files already read (about 80 MB), so `update` can skip them.
 - `.claude/skills/ifs-codebase/SKILL.md`, a skill that Claude Code loads in that folder.
   It tells Claude when to use the queries below instead of grep, gives the full paths of
   `ifsdep-ai.exe` and the index, and lists the IFS rules the index follows (layers,
   overrides, generated methods).
 
-Nothing else writes these two files: not indexing, and not the desktop app. Run it again
-to refresh them after the code changes. It won't write inside the IFS folders. The
+Nothing else writes these files: not indexing, and not the desktop app. Run it again
+to refresh them after the code changes, or, when only Cust changed, run
+
+```sh
+ifsdep-ai update [--index <dir>\ifsdep-ai.idx]
+```
+
+It uses the folders the index was built from and the saved Core, so it takes about
+9 seconds instead of 17. If Core's saved copy is missing or from another version of
+`ifsdep-ai`, it reads Core again. After a Core update (a new `--core` folder), run `init`. It won't write inside the IFS folders. The
 queries each take about a second:
 
 | Command | Answers |

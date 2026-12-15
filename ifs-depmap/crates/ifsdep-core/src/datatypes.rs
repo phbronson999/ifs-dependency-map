@@ -17,7 +17,16 @@ use crate::entity::{Attribute, ParsedEntity};
 use crate::model::*;
 use crate::plsql;
 use crate::sqlscope::{self, FromItem};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::{Arc, Mutex};
+
+thread_local! {
+    /// What the current resolution chain is resolving: guards against cycles (a view reading
+    /// itself, mutually recursive functions). Per thread, since chains run on every core.
+    static VISITING: RefCell<HashSet<String>> = RefCell::default();
+    /// How deep the current expression is nested.
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
+}
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,11 +200,7 @@ struct Resolver<'a> {
     methods: HashMap<(usize, String), Vec<usize>>,
     /// (unit, name upper) → the generated method (Get, Get_<Attr>, Get_<Attr>_Db).
     generated_methods: HashMap<(usize, String), usize>,
-    lines: RefCell<HashMap<usize, Vec<String>>>,
-    /// Guards against cycles (a view reading itself, mutually recursive functions).
-    visiting: RefCell<HashSet<String>>,
-    /// How deep the current expression is nested.
-    depth: RefCell<usize>,
+    lines: Mutex<HashMap<usize, Arc<Vec<String>>>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -277,20 +282,24 @@ impl<'a> Resolver<'a> {
             packages,
             methods,
             generated_methods,
-            lines: RefCell::default(),
-            visiting: RefCell::default(),
-            depth: RefCell::default(),
+            lines: Mutex::default(),
         }
     }
 
     fn line(&self, file: usize, line: usize) -> String {
-        let mut cache = self.lines.borrow_mut();
-        let lines = cache.entry(file).or_insert_with(|| {
-            std::fs::read(&self.idx.files[file].abs_path)
-                .map(|b| String::from_utf8_lossy(&b).lines().map(|l| l.to_string()).collect())
-                .unwrap_or_default()
-        });
+        let lines = self.cached_lines(file);
         line.checked_sub(1).and_then(|i| lines.get(i)).cloned().unwrap_or_default()
+    }
+
+    /// A file's lines, read once. Read outside the lock, so threads don't wait on each other's disk reads.
+    fn cached_lines(&self, file: usize) -> Arc<Vec<String>> {
+        if let Some(l) = self.lines.lock().unwrap().get(&file) {
+            return l.clone();
+        }
+        let read: Vec<String> = std::fs::read(&self.idx.files[file].abs_path)
+            .map(|b| String::from_utf8_lossy(&b).lines().map(|l| l.to_string()).collect())
+            .unwrap_or_default();
+        self.lines.lock().unwrap().entry(file).or_insert_with(|| Arc::new(read)).clone()
     }
 
     /// The generated method `name` of package `pkg`.
@@ -299,18 +308,17 @@ impl<'a> Resolver<'a> {
         self.generated_methods.get(&(u, name.to_ascii_uppercase())).map(|&oi| &self.idx.objects[oi])
     }
 
-    fn file_lines(&self, file: usize) -> Vec<String> {
-        self.line(file, 1);
-        self.lines.borrow()[&file].clone()
+    fn file_lines(&self, file: usize) -> Arc<Vec<String>> {
+        self.cached_lines(file)
     }
 
     /// Runs `f` unless `key` is already being resolved further up.
     fn guarded<T>(&self, key: String, f: impl FnOnce() -> Option<T>) -> Option<T> {
-        if !self.visiting.borrow_mut().insert(key.clone()) {
+        if !VISITING.with(|v| v.borrow_mut().insert(key.clone())) {
             return None;
         }
         let out = f();
-        self.visiting.borrow_mut().remove(&key);
+        VISITING.with(|v| v.borrow_mut().remove(&key));
         out
     }
 
@@ -413,12 +421,12 @@ impl<'a> Resolver<'a> {
     /// bare column in a DB_SQL_IMPLEMENTATION (the LU's own table).
     fn expr(&self, e: &str, from: &[FromItem], own_lu: Option<&str>) -> Option<Origin> {
         // A hard limit on nesting, whatever the expression: deeper chains aren't followed.
-        if *self.depth.borrow() > 40 {
+        if DEPTH.with(|d| d.get()) > 40 {
             return None;
         }
-        *self.depth.borrow_mut() += 1;
+        DEPTH.with(|d| d.set(d.get() + 1));
         let out = self.expr_inner(e, from, own_lu);
-        *self.depth.borrow_mut() -= 1;
+        DEPTH.with(|d| d.set(d.get() - 1));
         out
     }
 
@@ -684,6 +692,9 @@ pub fn run(idx: &Index, inputs: Inputs) -> Vec<Finding> {
     let mut targets: Vec<Target> = Vec::new();
     let mut lus: Vec<&String> = r.lus.keys().collect();
     lus.sort();
+    // Each derived attribute is traced to its origin on its own, on every core; the findings
+    // are then made in LU and attribute order.
+    let mut work: Vec<(String, usize, &Attribute, Kind)> = Vec::new();
     for key in lus {
         let files = &r.lus[key];
         let lu = files[0].1.name.as_ref().unwrap().0.clone();
@@ -693,17 +704,21 @@ pub fn run(idx: &Index, inputs: Inputs) -> Vec<Finding> {
                     continue;
                 }
                 let Some(declared) = attr_kind(a.datatype.as_deref()) else { continue };
-                let Some(origin) = r.derived(f, a, &lu) else { continue };
-                let length_short = declared == Kind::Text
-                    && origin.kind == Kind::Text
-                    && matches!((a.length, origin.length), (Some(d), Some(o)) if d < o);
-                if origin.kind == declared && !length_short {
-                    continue;
-                }
-                out.push(finding(idx, &r, &callers, f, a, &lu, declared, &origin, length_short));
-                targets.push(Target { finding: out.len() - 1, lu: lu.clone(), attr: a, origin: origin.kind, origin_length: origin.length, length_short });
+                work.push((lu.clone(), f, a, declared));
             }
         }
+    }
+    let origins = crate::par::map(&work, &|| true, &|_, (lu, f, a, _)| r.derived(*f, a, lu));
+    for (&(ref lu, f, a, declared), origin) in work.iter().zip(origins) {
+        let Some(origin) = origin.flatten() else { continue };
+        let length_short = declared == Kind::Text
+            && origin.kind == Kind::Text
+            && matches!((a.length, origin.length), (Some(d), Some(o)) if d < o);
+        if origin.kind == declared && !length_short {
+            continue;
+        }
+        out.push(finding(idx, &r, &callers, f, a, lu, declared, &origin, length_short));
+        targets.push(Target { finding: out.len() - 1, lu: lu.clone(), attr: a, origin: origin.kind, origin_length: origin.length, length_short });
     }
     places(idx, &r, &callers, &targets, &mut out);
     out
@@ -878,12 +893,15 @@ fn places(idx: &Index, r: &Resolver, callers: &HashMap<&str, Vec<&Edge>>, target
     }
     let rel_by_name: HashMap<&str, &str> = idx.relations.iter().map(|x| (x.name.as_str(), x.id.as_str())).collect();
     let no_files = HashSet::new();
-    for (ti, t) in targets.iter().enumerate() {
+    // Each target is looked for on its own, on every core; the hits are added in target order.
+    type Hit = (usize, usize, String);
+    let per_target = |_: usize, t: &Target| -> (Vec<Hit>, Vec<Hit>) {
+        let (mut must_t, mut check_t) = (Vec::new(), Vec::new());
         let declared = t.attr.datatype.clone().unwrap_or_default();
         if let Some(g) = gen(t, &getter(t)) {
             // Projections fetching the getter are under "must change" already.
             for e in callers.get(g.id.as_str()).into_iter().flatten().filter(|e| !idx.files[e.file].kind.is_marble()) {
-                check[ti].push((e.file, e.line, format!("calls {}.{}(), which returns {declared}", pkg(t), getter(t))));
+                check_t.push((e.file, e.line, format!("calls {}.{}(), which returns {declared}", pkg(t), getter(t))));
             }
         }
         // The field of the record Get() returns: `var.column` where `var` is declared as the
@@ -905,7 +923,7 @@ fn places(idx: &Index, r: &Resolver, callers: &HashMap<&str, Vec<&Edge>>, target
                         let via_var = vars.iter().any(|v| has_word(&l.replace(&format!("{v}.{col}"), &format!(" {v}__{col} ")), &format!("{v}__{col}")));
                         let direct = l.contains(&get_call) && l.contains(&format!(").{col}"));
                         if via_var || direct {
-                            check[ti].push((f, i + 1, format!("reads {col} from the record {}.Get() returns", pkg(t))));
+                            check_t.push((f, i + 1, format!("reads {col} from the record {}.Get() returns", pkg(t))));
                         }
                     }
                 }
@@ -936,7 +954,7 @@ fn places(idx: &Index, r: &Resolver, callers: &HashMap<&str, Vec<&Edge>>, target
                     for ln in b.select_line..=end.min(plines.len()) {
                         let l = plines[ln - 1].to_ascii_lowercase();
                         if unprefixed.contains(&ln) || l.contains(&format!("{alias}.{col}")) && has_word(&l.replace(&format!("{alias}.{col}"), " __hit__ "), "__hit__") {
-                            check[ti].push((f, ln, format!("selects {col} from view {view}")));
+                            check_t.push((f, ln, format!("selects {col} from view {view}")));
                         }
                     }
                 }
@@ -954,11 +972,16 @@ fn places(idx: &Index, r: &Resolver, callers: &HashMap<&str, Vec<&Edge>>, target
                             Some(_) => continue,
                             None => format!("{other}.{} copies it (USE_DEFINITION)", u.attribute()),
                         };
-                        must[ti].push((ef, u.line, note));
+                        must_t.push((ef, u.line, note));
                     }
                 }
             }
         }
+        (must_t, check_t)
+    };
+    for (ti, (m, c)) in crate::par::map(targets, &|| true, &per_target).into_iter().flatten().enumerate() {
+        must[ti].extend(m);
+        check[ti].extend(c);
     }
 
     for (ti, t) in targets.iter().enumerate() {

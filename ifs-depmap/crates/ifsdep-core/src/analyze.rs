@@ -40,16 +40,31 @@ pub struct Columns {
 }
 
 pub fn run(idx: &Index, cols: &Columns) -> Vec<Finding> {
-    let mut out = Vec::new();
-    let mut src = Source::default();
-    cycles(idx, &mut out);
-    duplicates(idx, &mut src, &mut out);
-    overrides(idx, &mut out);
-    connections(idx, &mut out);
-    dynamic_annotations(idx, &mut out);
-    layers(idx, &mut out);
-    ambiguous_columns(idx, cols, &mut src, &mut out);
-    out
+    // The rules are independent: each runs on its own thread, and their findings are joined
+    // in this order, so the result is the same as running them one after another.
+    type Rule<'a> = Box<dyn FnOnce(&mut Vec<Finding>) + Send + 'a>;
+    let rules: Vec<Rule> = vec![
+        Box::new(|out| cycles(idx, out)),
+        Box::new(|out| duplicates(idx, &mut Source::default(), out)),
+        Box::new(|out| overrides(idx, out)),
+        Box::new(|out| connections(idx, out)),
+        Box::new(|out| dynamic_annotations(idx, out)),
+        Box::new(|out| layers(idx, out)),
+        Box::new(|out| ambiguous_columns(idx, cols, &mut Source::default(), out)),
+    ];
+    std::thread::scope(|s| {
+        let running: Vec<_> = rules
+            .into_iter()
+            .map(|rule| {
+                s.spawn(move || {
+                    let mut out = Vec::new();
+                    rule(&mut out);
+                    out
+                })
+            })
+            .collect();
+        running.into_iter().flat_map(|h| h.join().expect("a rule panicked")).collect()
+    })
 }
 
 /// A Cust column on relation R, used without an alias prefix in a query block whose FROM
