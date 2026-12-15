@@ -8,6 +8,8 @@
 //! - OVERRIDE_NO_BASE: `@Override`/`@Overtake` with nothing to layer over.
 //! - CONNECTION_MISSING / DYNAMIC_NOT_GUARDED: cross-component dependencies
 //!   checked against deploy.ini `[Connections]`.
+//! - DYNAMIC_ANNOTATION_NOT_ALLOWED: `@DynamicComponentDependency` on a public or `__` method
+//!   of a `.plsql` package, which declares it in the package spec.
 //! - LAYER_MISMATCH: a file in the wrong folder for its declared layer.
 //! - COLUMN_AMBIGUOUS: a column Cust adds to a view or table makes an unprefixed column
 //!   name in a query ambiguous, because another relation in the same FROM has it too.
@@ -44,6 +46,7 @@ pub fn run(idx: &Index, cols: &Columns) -> Vec<Finding> {
     duplicates(idx, &mut src, &mut out);
     overrides(idx, &mut out);
     connections(idx, &mut out);
+    dynamic_annotations(idx, &mut out);
     layers(idx, &mut out);
     ambiguous_columns(idx, cols, &mut src, &mut out);
     out
@@ -641,6 +644,17 @@ fn connections(idx: &Index, out: &mut Vec<Finding>) {
         })
         .collect();
     let reaches = |from: &str, to: &str| static_reach.get(from).is_some_and(|s| s.contains(to));
+    // PL/SQL methods per file, by line: the method a call is in decides which guard is allowed.
+    let mut methods: HashMap<usize, Vec<(usize, &str)>> = HashMap::new();
+    for o in idx.objects.iter().filter(|o| is_plsql_method(idx, o)) {
+        methods.entry(o.file).or_default().push((o.line, o.name.as_str()));
+    }
+    for m in methods.values_mut() {
+        m.sort_unstable();
+    }
+    let method_at = |file: usize, line: usize| -> Option<&str> {
+        methods.get(&file)?.iter().take_while(|(l, _)| *l <= line).last().map(|(_, n)| *n)
+    };
 
     for e in &idx.edges {
         if !matches!(e.kind, EdgeKind::Include | EdgeKind::Calls) {
@@ -708,21 +722,34 @@ fn connections(idx: &Index, out: &mut Vec<Finding>) {
                     )
                 } else {
                     let first = e.detail.as_deref().unwrap_or("").split(", ").next().unwrap_or("").to_string();
-                    format!(
-                        "-- {}:{}\n+ $IF Component_{}_SYS.INSTALLED $THEN\n     {}.{first}(…);\n+ $END\n\n-- or annotate the whole method:\n+ @DynamicComponentDependency {tgt}",
-                        file.rel_path,
-                        e.line,
-                        cap(tgt),
-                        target_unit.name
-                    )
+                    let call = format!("{}.{first}(…);", target_unit.name);
+                    match method_at(e.file, e.line) {
+                        Some(m) if may_annotate(m) => format!(
+                            "-- {}:{}\n+ $IF Component_{}_SYS.INSTALLED $THEN\n     {call}\n+ $END\n\n-- or annotate the whole method ({m}):\n+ @DynamicComponentDependency {tgt}",
+                            file.rel_path,
+                            e.line,
+                            cap(tgt)
+                        ),
+                        // The package spec declares this method, so it must compile without the
+                        // component: no annotation, and an $ELSE for installs without it.
+                        m => format!(
+                            "-- {}:{}{}\n+ $IF Component_{}_SYS.INSTALLED $THEN\n     {call}\n+ $ELSE\n+    NULL; -- what to do without {tgt} (a function returns a value here)\n+ $END",
+                            file.rel_path,
+                            e.line,
+                            m.map_or(String::new(), |m| format!(" (in {m}: @DynamicComponentDependency is only allowed on ___ methods)")),
+                            cap(tgt)
+                        ),
+                    }
                 };
                 let mut f = finding(
                     Severity::Warning,
                     "DYNAMIC_NOT_GUARDED",
                     format!("Optional component {tgt} used without a guard"),
                     format!(
-                        "{} {what}. {tgt} is a DYNAMIC connection of {src}, so the usage needs @DynamicComponentDependency or a Component_{}_SYS.INSTALLED check, for {tgt} or for a component that needs {tgt} STATIC.",
+                        "{} {what}. {tgt} is a DYNAMIC connection of {src}, so the usage needs {}a Component_{}_SYS.INSTALLED check, for {tgt} or for a component that needs {tgt} STATIC.",
                         file.rel_path,
+                        // Only a ___ method (or a fragment include) may carry the annotation.
+                        if e.kind == EdgeKind::Include || method_at(e.file, e.line).is_some_and(may_annotate) { "@DynamicComponentDependency or " } else { "" },
                         cap(tgt)
                     ),
                 );
@@ -738,6 +765,56 @@ fn connections(idx: &Index, out: &mut Vec<Finding>) {
             }
             _ => {}
         }
+    }
+}
+
+/// A hand-written PL/SQL procedure or function (not a projection or generated method).
+fn is_plsql_method(idx: &Index, o: &Object) -> bool {
+    matches!(o.kind.as_str(), "procedure" | "function")
+        && o.section.is_none()
+        && !o.generated
+        && matches!(idx.files[o.file].kind, FileKind::Plsql | FileKind::Plsvc)
+}
+
+/// `@DynamicComponentDependency` is allowed on `___` methods, which stay out of the package spec.
+fn may_annotate(method: &str) -> bool {
+    method.ends_with("___")
+}
+
+/// `@DynamicComponentDependency` on a public or `__` method of a `.plsql` package. Those are
+/// declared in the package spec, so the package has to compile without the component: the
+/// code needs `$IF Component_X_SYS.INSTALLED $THEN ... $ELSE ... $END` instead. (25.1.16 Core
+/// has none in a `database` folder. `.plsvc` helpers aren't in the spec, and Core annotates
+/// some of them, so they aren't checked.)
+fn dynamic_annotations(idx: &Index, out: &mut Vec<Finding>) {
+    for o in idx.objects.iter().filter(|o| is_plsql_method(idx, o)) {
+        let file = &idx.files[o.file];
+        let (Some(comp), FileKind::Plsql) = (o.dynamic.as_deref(), file.kind) else { continue };
+        if may_annotate(&o.name) || !file.rel_path.contains("/database/") {
+            continue;
+        }
+        let mut f = finding(
+            Severity::Error,
+            "DYNAMIC_ANNOTATION_NOT_ALLOWED",
+            format!("@DynamicComponentDependency on {}, which isn't a ___ method", o.name),
+            format!(
+                "{} annotates {} with @DynamicComponentDependency {comp}. The annotation is only allowed on ___ methods; {} is declared in the package spec, so it has to compile without {comp}.",
+                file.rel_path, o.name, o.name
+            ),
+        );
+        f.nodes = vec![o.id.clone()];
+        f.location = Some(Location { file: o.file, line: o.line });
+        f.suggestion = Some(Suggestion {
+            summary: format!("Remove the annotation and guard the {comp} code in the body."),
+            snippet: Some(format!(
+                "-- {}:{}\n- @DynamicComponentDependency {comp}\n  ...\n+ $IF Component_{}_SYS.INSTALLED $THEN\n     -- the code that uses {comp}\n+ $ELSE\n+    NULL; -- what to do without {comp} (a function returns a value here)\n+ $END",
+                file.rel_path,
+                o.line,
+                cap(comp)
+            )),
+            target: Some(file.rel_path.clone()),
+        });
+        out.push(f);
     }
 }
 
