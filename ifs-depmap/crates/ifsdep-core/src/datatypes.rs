@@ -793,17 +793,19 @@ fn places(idx: &Index, r: &Resolver, callers: &HashMap<&str, Vec<&Edge>>, target
     // name (`Get_X`, any case): one pass over its words, instead of a search per name.
     let name_set: HashSet<&str> = names.iter().map(String::as_str).collect();
     let getter_set: HashSet<String> = targets.iter().map(|t| getter(t).to_ascii_lowercase()).collect();
-    for (fi, file) in idx.files.iter().enumerate() {
+    // Each file is read on its own, on every core; the hits are added in file order.
+    let scan_file = |fi: usize, file: &SourceFile| -> Vec<(usize, (usize, usize, String))> {
+        let mut hits = Vec::new();
         if !file.kind.is_marble() {
-            continue;
+            return hits;
         }
-        let Ok(bytes) = std::fs::read(&file.abs_path) else { continue };
+        let Ok(bytes) = std::fs::read(&file.abs_path) else { return hits };
         let text = String::from_utf8_lossy(&bytes);
         let mentions = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| {
             name_set.contains(w) || (w.len() > 4 && w[..4].eq_ignore_ascii_case("get_") && getter_set.contains(&w.to_ascii_lowercase()))
         });
         if !mentions {
-            continue;
+            return hits;
         }
         let mut depth = 0;
         let mut ctx: Option<(String, Option<String>)> = None;
@@ -828,7 +830,7 @@ fn places(idx: &Index, r: &Resolver, callers: &HashMap<&str, Vec<&Edge>>, target
                     let over_lu = ctx.as_ref().is_some_and(|(n, u)| n.eq_ignore_ascii_case(&tg.lu) || u.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&tg.lu)));
                     if name == tg.attr.name && over_lu {
                         if let Some(note) = wrong_type(ty, tg) {
-                            must[ti].push((fi, i + 1, note));
+                            hits.push((ti, (fi, i + 1, note)));
                         }
                     }
                 }
@@ -837,14 +839,14 @@ fn places(idx: &Index, r: &Resolver, callers: &HashMap<&str, Vec<&Edge>>, target
                 for (ti, tg) in targets.iter().enumerate() {
                     if tl.starts_with("fetch") && tl.contains(&getters[ti]) {
                         if let Some(note) = wrong_type(ty, tg) {
-                            must[ti].push((fi, *line, format!("{name} fetches {}.{}: {note}", pkg(tg), getter(tg))));
+                            hits.push((ti, (fi, *line, format!("{name} fetches {}.{}: {note}", pkg(tg), getter(tg)))));
                         }
                     }
                     if tg.origin == Kind::Text && tl.starts_with("maxlength") {
                         let n: String = tl.chars().filter(|c| c.is_ascii_digit()).collect();
                         let over = ctx.as_ref().is_some_and(|(c, u)| c.eq_ignore_ascii_case(&tg.lu) || u.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&tg.lu)));
                         if *name == tg.attr.name && over && n.parse::<u32>().ok().zip(tg.origin_length).is_some_and(|(m, o)| m < o) {
-                            must[ti].push((fi, i + 1, format!("maxlength {n} is shorter than its values ({})", tg.origin_length.unwrap())));
+                            hits.push((ti, (fi, i + 1, format!("maxlength {n} is shorter than its values ({})", tg.origin_length.unwrap()))));
                         }
                     }
                 }
@@ -858,6 +860,12 @@ fn places(idx: &Index, r: &Resolver, callers: &HashMap<&str, Vec<&Edge>>, target
                 ctx = None;
                 cur = None;
             }
+        }
+            hits
+    };
+    for hits in crate::par::map(&idx.files, &|| true, &scan_file).into_iter().flatten() {
+        for (ti, hit) in hits {
+            must[ti].push(hit);
         }
     }
 
