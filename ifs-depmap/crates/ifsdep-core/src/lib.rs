@@ -21,6 +21,7 @@ pub mod graph;
 pub mod json;
 pub mod marble;
 pub mod model;
+pub mod par;
 pub mod plsql;
 pub mod scan;
 pub mod sqlscope;

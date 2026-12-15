@@ -71,6 +71,34 @@ fn strip_cust(stem: &str) -> &str {
     stem.strip_suffix("-Cust").or_else(|| stem.strip_suffix("-cust")).unwrap_or(stem)
 }
 
+/// Reads and parses `files` on all cores. Each result is the parsed file and its line count,
+/// or a note saying why it couldn't be read. `go` is asked between files (false stops early:
+/// the caller checks for cancellation); `done` gets the number of files finished so far.
+fn parse_all(files: &[scan::Scanned], go: &(dyn Fn() -> bool + Sync), done: &(dyn Fn(usize) + Sync)) -> Vec<Result<(Parsed, usize), String>> {
+    use std::sync::atomic::AtomicUsize;
+    let parse_one = |s: &scan::Scanned| -> Result<(Parsed, usize), String> {
+        let text = match std::fs::read(&s.abs) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(e) => return Err(format!("could not read {}: {e}", s.abs.display())),
+        };
+        let p = match s.kind {
+            FileKind::Client | FileKind::Projection | FileKind::Fragment => Parsed::Marble(marble::parse(&text, s.kind)),
+            FileKind::Plsvc | FileKind::Plsql => Parsed::Plsql(plsql::parse(&text)),
+            FileKind::DeployIni => Parsed::Deploy(deployini::parse(&text)),
+            FileKind::Views | FileKind::Storage | FileKind::Cre => Parsed::Db(db::parse(&text)),
+            FileKind::Entity => Parsed::Entity(entity::parse(&text)),
+        };
+        Ok((p, text.lines().count()))
+    };
+    let finished = AtomicUsize::new(0);
+    let out = crate::par::map(files, go, &|_, s| {
+        let r = parse_one(s);
+        done(finished.fetch_add(1, Ordering::Relaxed) + 1);
+        r
+    });
+    out.into_iter().map(|r| r.unwrap_or_else(|| Err(String::new()))).collect()
+}
+
 /// Indexes the folders. With a `cancel` flag set midway, returns an empty index with a note;
 /// use `try_index` to tell cancellation apart.
 pub fn index(opts: &IndexOptions) -> Index {
@@ -106,26 +134,21 @@ pub fn try_index(opts: &IndexOptions) -> Result<Index, Cancelled> {
         idx.notes.extend(notes);
         let (total, stage) = (files.len(), format!("Reading {layer:?} files"));
         idx.stamps.extend(files.iter().map(|s| crate::stamp::Stamp { path: s.abs.display().to_string(), size: s.size, modified: s.modified }));
-        for (n, s) in files.into_iter().enumerate() {
-            check()?;
-            if n % 250 == 0 || n + 1 == total {
-                report(&stage, n + 1, total);
+        // Reading and parsing is most of the time on a full Core, and each file is independent:
+        // parse on every core, then add the results in scan order so the index is the same.
+        let read = parse_all(&files, &|| check().is_ok(), &|n| {
+            if n % 250 == 0 || n == total {
+                report(&stage, n, total);
             }
-            let text = match std::fs::read(&s.abs) {
-                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-                Err(e) => {
-                    idx.notes.push(format!("could not read {}: {e}", s.abs.display()));
+        });
+        check()?;
+        for (s, r) in files.into_iter().zip(read) {
+            let (p, lines) = match r {
+                Ok(r) => r,
+                Err(note) => {
+                    idx.notes.push(note);
                     continue;
                 }
-            };
-            let p = match s.kind {
-                FileKind::Client | FileKind::Projection | FileKind::Fragment => {
-                    Parsed::Marble(marble::parse(&text, s.kind))
-                }
-                FileKind::Plsvc | FileKind::Plsql => Parsed::Plsql(plsql::parse(&text)),
-                FileKind::DeployIni => Parsed::Deploy(deployini::parse(&text)),
-                FileKind::Views | FileKind::Storage | FileKind::Cre => Parsed::Db(db::parse(&text)),
-                FileKind::Entity => Parsed::Entity(entity::parse(&text)),
             };
             let (hdr_component, hdr_layer) = match &p {
                 Parsed::Marble(m) => (m.component.clone(), m.layer.clone()),
@@ -148,7 +171,7 @@ pub fn try_index(opts: &IndexOptions) -> Result<Index, Cancelled> {
                 declared_layer: hdr_layer,
                 unit: None,
                 role: FileRole::Config,
-                lines: text.lines().count(),
+                lines,
             });
             parsed.push(p);
         }
@@ -483,13 +506,15 @@ pub fn try_index(opts: &IndexOptions) -> Result<Index, Cancelled> {
         .filter(|e| e.kind == EdgeKind::UsesProjection)
         .map(|e| (e.from.clone(), e.to.clone()))
         .collect();
+    // Each client's includes, in edge order (looked up once, not per client: that was quadratic).
+    let mut includes_of: HashMap<&str, Vec<usize>> = HashMap::new();
+    for e in edges.iter().filter(|e| e.kind == EdgeKind::Include) {
+        includes_of.entry(e.from.as_str()).or_default().push(e.id);
+    }
+    let includes_of: HashMap<String, Vec<Edge>> =
+        includes_of.into_iter().map(|(k, v)| (k.to_string(), v.into_iter().map(|i| edges[i].clone()).collect())).collect();
     for (client, proj) in uses {
-        let incs: Vec<Edge> = edges
-            .iter()
-            .filter(|e| e.kind == EdgeKind::Include && e.from == client)
-            .cloned()
-            .collect();
-        for inc in incs {
+        for inc in includes_of.get(&client).into_iter().flatten() {
             if implicit_seen.insert((proj.clone(), inc.to.clone())) {
                 let mut e = edge(proj.clone(), inc.to.clone(), EdgeKind::ImplicitInclude, inc.file, inc.line, inc.layer);
                 e.dynamic = inc.dynamic.clone();
