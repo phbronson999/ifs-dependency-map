@@ -31,4 +31,27 @@
          <LENGTH>25</LENGTH>
       </ATTRIBUTE>
    </ATTRIBUTES>
+   <STATES>
+      <STATE>
+         <NAME>Planned</NAME>
+         <TRANSITIONS>
+            <TRANSITION>
+               <EVENT>Release Order</EVENT>
+               <TO_STATE>Released</TO_STATE>
+            </TRANSITION>
+         </TRANSITIONS>
+      </STATE>
+      <STATE>
+         <NAME>Released</NAME>
+         <TRANSITIONS>
+            <TRANSITION>
+               <EVENT>Close</EVENT>
+               <TO_STATE>Closed</TO_STATE>
+            </TRANSITION>
+         </TRANSITIONS>
+      </STATE>
+      <STATE>
+         <NAME>Closed</NAME>
+      </STATE>
+   </STATES>
 </ENTITY>

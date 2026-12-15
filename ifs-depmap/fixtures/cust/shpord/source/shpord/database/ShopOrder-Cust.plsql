@@ -37,8 +37,8 @@ BEGIN
    super(remrec_);
 END Check_Delete___;
 
--- A state event generated from the entity's state machine. Core calls it, so its
--- base exists below Core; it is still reported until .entity files are parsed.
+-- A state event. Its base is the procedure IFS generates from the entity's
+-- state machine (event Close), which no source file declares.
 @Override
 PROCEDURE Close__ (
    order_no_ IN VARCHAR2 )

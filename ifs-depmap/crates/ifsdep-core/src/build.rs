@@ -303,7 +303,9 @@ pub fn try_index(opts: &IndexOptions) -> Result<Index, Cancelled> {
     // per public enumeration, except for attributes with EXCLUDE_GET_METHOD. They are in no
     // source file, so they become objects pointing at the entity; a name the package declares
     // itself is the hand-written method instead. Derived attributes they return are linked to
-    // what their DB_SQL_IMPLEMENTATION calls further down.
+    // what their DB_SQL_IMPLEMENTATION calls further down. Each state machine event generates a
+    // `<Event>__` procedure (`PromoteToAppInProgress` → `Promote_To_App_In_Progress__`, and
+    // `Commit Work Package` → `Commit_Work_Package__`).
     let mut generated_reads: Vec<(usize, usize, usize)> = Vec::new(); // (object, entity file, attribute)
     {
         let mut by_lu: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -315,7 +317,8 @@ pub fn try_index(opts: &IndexOptions) -> Result<Index, Cancelled> {
         // What each package declares itself, collected once (one pass over every object per LU
         // took most of this stage on a full Core).
         let mut declared_in: HashMap<String, HashSet<String>> = HashMap::new();
-        for o in &idx.objects {
+        // An @Override/@Overtake layers over the generated method, so it doesn't replace it.
+        for o in idx.objects.iter().filter(|o| o.modifier.is_none()) {
             declared_in.entry(o.unit.clone()).or_default().insert(o.name.to_ascii_uppercase());
         }
         let none = HashSet::new();
@@ -332,7 +335,7 @@ pub fn try_index(opts: &IndexOptions) -> Result<Index, Cancelled> {
             // are overloads (the getter takes the LU's keys), e.g. Customer_Order_API's
             // Get_Customer_Po_No(order_no_) and Get_Customer_Po_No(customer_po_no_, customer_no_, ...).
             // Get() itself is replaced by a hand-written one.
-            let mut add = |idx: &mut Index, name: String, file: usize, line: usize, overload: bool| -> Option<usize> {
+            let mut add = |idx: &mut Index, kind: &str, name: String, file: usize, line: usize, overload: bool| -> Option<usize> {
                 let upper = name.to_ascii_uppercase();
                 if (!overload && declared.contains(&upper)) || !made.insert(upper) {
                     return None;
@@ -342,7 +345,7 @@ pub fn try_index(opts: &IndexOptions) -> Result<Index, Cancelled> {
                     id: format!("o{oi}"),
                     unit: unit_id.clone(),
                     file,
-                    kind: "function".into(),
+                    kind: kind.into(),
                     name,
                     line,
                     modifier: None,
@@ -356,19 +359,26 @@ pub fn try_index(opts: &IndexOptions) -> Result<Index, Cancelled> {
                 });
                 Some(oi)
             };
-            let get = add(&mut idx, "Get".into(), files[0], lu_line, false);
+            let get = add(&mut idx, "function", "Get".into(), files[0], lu_line, false);
             for &f in files.iter() {
                 let Parsed::Entity(e) = &parsed[f] else { continue };
+                for (event, line) in &e.events {
+                    let words: String = event.split_whitespace().map(|w| {
+                        let mut c = w.chars();
+                        c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default()
+                    }).collect();
+                    add(&mut idx, "procedure", format!("{}__", plsql::snake_name(&words)), f, *line, false);
+                }
                 for (ai, a) in e.attributes.iter().enumerate() {
                     if a.name.is_empty() || !a.public || a.exclude_get {
                         continue;
                     }
-                    let getter = add(&mut idx, format!("Get_{}", plsql::snake_name(&a.name)), f, a.line, true);
+                    let getter = add(&mut idx, "function", format!("Get_{}", plsql::snake_name(&a.name)), f, a.line, true);
                     // Also for a LOOKUP with an ENUMERATION_NAME (25R1: Core calls 46 of these
                     // and none is hand-written, e.g. Company_API.Get_Country_Db).
                     let lookup = a.datatype.as_deref() == Some("LOOKUP") && a.enumeration_name.is_some();
                     if a.enumeration || lookup {
-                        add(&mut idx, format!("Get_{}_Db", plsql::snake_name(&a.name)), f, a.line, true);
+                        add(&mut idx, "function", format!("Get_{}_Db", plsql::snake_name(&a.name)), f, a.line, true);
                     }
                     if a.implementation.is_some() {
                         for o in [get, getter].into_iter().flatten() {

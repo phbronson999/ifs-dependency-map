@@ -135,10 +135,14 @@ fn overrides_resolve_to_core_or_pure_cust_bases() {
     assert_eq!(plsql.base_origin, Some(Layer::Core));
 
     let no_base: Vec<_> = findings(&idx, "OVERRIDE_NO_BASE").iter().map(|f| (f.severity, f.title.clone())).collect();
-    assert_eq!(no_base.len(), 3, "{no_base:?}");
+    assert_eq!(no_base.len(), 2, "{no_base:?}");
     assert!(no_base.iter().any(|(s, t)| *s == Severity::Warning && t.contains("Check_Update_Ti___")));
-    // A state event's base is generated from the .entity state machine, which isn't parsed yet.
-    assert!(no_base.iter().any(|(s, t)| *s == Severity::Warning && t.contains("Close__")));
+    // A state event's base is generated from the .entity state machine.
+    let close = object(&idx, "Shop_Order_API", "Close__", true);
+    let base = &idx.objects[id_index(close.base.as_ref().expect("Close__ has a base"))];
+    assert!(base.generated && base.kind == "procedure");
+    // An event name with spaces becomes one snake-case name.
+    assert!(idx.objects.iter().any(|o| o.generated && o.name == "Release_Order__"));
     assert!(no_base.iter().any(|(s, t)| *s == Severity::Info && t.contains("ShopOrderOperation")));
 }
 
@@ -371,7 +375,7 @@ fn unresolved_include() {
 #[test]
 fn total_findings_are_exactly_the_planted_ones() {
     let idx = fixtures();
-    assert_eq!(idx.findings.len(), 21);
+    assert_eq!(idx.findings.len(), 20);
 }
 
 #[test]
