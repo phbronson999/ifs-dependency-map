@@ -111,6 +111,18 @@ fn findings_filter() {
 }
 
 #[test]
+fn findings_cust_only_says_what_it_left_out() {
+    let (_, ix) = fixtures();
+    let cust = ix.findings.iter().filter(|f| f.involves_cust).count();
+    let core_only = ix.findings.len() - cust;
+    assert!(cust > 0 && core_only > 0, "the fixtures need both kinds");
+    let s = ix.findings_list(None, None, None, true, &opts()).unwrap();
+    assert!(s.starts_with(&format!("{cust} findings\n(Cust only: {core_only} more involve only Core code; --all shows them)")), "{s}");
+    let s = ix.findings_list(None, None, None, false, &opts()).unwrap();
+    assert!(s.starts_with(&format!("{} findings\n\n", ix.findings.len())), "{s}");
+}
+
+#[test]
 fn trace_says_where_each_call_goes() {
     let (_, ix) = fixtures();
     let s = ix.trace("ShopOrderHandling.Get_Default_Site___", &opts()).unwrap();

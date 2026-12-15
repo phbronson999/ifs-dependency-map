@@ -196,7 +196,7 @@ queries each take about a second:
 | `ifsdep-ai impact <name> [--depth N]` | every unit a change reaches, nearest first, Cust first |
 | `ifsdep-ai unit <name>` | a unit's files in both layers, what Cust adds or overrides, its links and findings |
 | `ifsdep-ai trace <Package_API.Method>` | what Trace shows, with where each call is defined |
-| `ifsdep-ai findings [--file …] [--unit …] [--rule …] [--cust]` | the findings, with the suggested fix |
+| `ifsdep-ai findings [--file …] [--unit …] [--rule …] [--all]` | the findings that involve Cust code, with the suggested fix; `--all` adds Core-only findings |
 | `ifsdep-ai status` | whether files changed since the index was written |
 
 `<name>` is `Unit.Object` (`Customer_Order_API.Get_Customer_Po_No`), a unit, an object, or a
