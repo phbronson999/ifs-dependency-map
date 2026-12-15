@@ -313,6 +313,28 @@ fn deploy_ini_connections() {
     let loc = dynamic[0].location.as_ref().unwrap();
     assert_eq!(idx.files[loc.file].root, Layer::Cust);
     assert!(dynamic[0].suggestion.as_ref().unwrap().snippet.as_ref().unwrap().contains("Component_Proj_SYS.INSTALLED"));
+    // The annotation is offered only in a ___ method (issue #27): Check_Insert___ gets it; the
+    // public Get_Project_Part_Description gets $IF ... $ELSE ... $END instead.
+    let snippet = |f: &Finding| f.suggestion.as_ref().unwrap().snippet.clone().unwrap();
+    assert!(snippet(dynamic[0]).contains("annotate the whole method (Check_Insert___)"), "{}", snippet(dynamic[0]));
+    assert!(dynamic[0].message.contains("needs @DynamicComponentDependency or a Component_"));
+    assert!(!snippet(dynamic[1]).contains("+ @DynamicComponentDependency"), "{}", snippet(dynamic[1]));
+    assert!(snippet(dynamic[1]).contains("$ELSE") && snippet(dynamic[1]).contains("in Get_Project_Part_Description"));
+    assert!(dynamic[1].message.contains("needs a Component_"));
+
+    // ...and an annotation already on a public .plsql method is an error of its own (issue #27).
+    // The guard still counts for DYNAMIC_NOT_GUARDED above; the method just can't carry it.
+    let not_allowed = findings(&idx, "DYNAMIC_ANNOTATION_NOT_ALLOWED");
+    let names: Vec<&str> = not_allowed.iter().map(|f| f.title.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "@DynamicComponentDependency on Get_Project_Name, which isn't a ___ method",
+            "@DynamicComponentDependency on Get_Part_Description, which isn't a ___ method"
+        ],
+        "{names:?}"
+    );
+    assert_eq!(not_allowed[0].severity, Severity::Error);
 
     // TIPROJ's Project_API calls are all guarded for PROJ, though PROJ is never the first or
     // only component of the nearest $IF or annotation (issue #23).
@@ -349,7 +371,7 @@ fn unresolved_include() {
 #[test]
 fn total_findings_are_exactly_the_planted_ones() {
     let idx = fixtures();
-    assert_eq!(idx.findings.len(), 19);
+    assert_eq!(idx.findings.len(), 21);
 }
 
 #[test]
