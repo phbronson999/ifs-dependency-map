@@ -1106,7 +1106,12 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
     // Every package (entity, utility or enumeration) gets these constants and Init.
     for (u, unit) in idx.units.iter().enumerate() {
         if unit.kind == UnitKind::Package {
-            package_names.entry(u).or_default().extend(["LU_NAME_", "LU_TYPE_", "MODULE_", "INIT"].map(String::from));
+            let names = package_names.entry(u).or_default();
+            names.extend(["LU_NAME_", "LU_TYPE_", "MODULE_", "INIT"].map(String::from));
+            // Deployed Xxx_SYS packages also declare service_ (Core uses it unqualified).
+            if unit.name.to_ascii_uppercase().ends_with("_SYS") {
+                names.insert("SERVICE_".to_string());
+            }
         }
     }
     for (&u, (states, lookup, enum_key)) in &entity_packages {
