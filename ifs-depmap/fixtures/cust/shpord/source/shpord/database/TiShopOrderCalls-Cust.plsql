@@ -54,4 +54,5 @@ BEGIN
    IF Level_0_Plan_API.Get_Count > 0 THEN
       App_Trace_SYS.Log_Txt('done');
    END IF;
+   App_Trace_SYS.Log_Text(App_Trace_SYS.service_);
 END Ti_Renamed_Packages;
