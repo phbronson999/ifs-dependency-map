@@ -22,6 +22,9 @@ pub struct Block {
     /// FROM, upper-cased: (prefix, column, line). A prefix from an enclosing block's FROM
     /// (a correlated subquery) is recorded there.
     pub qualified: Vec<(String, String, usize)>,
+    /// Prefixed names from inner blocks that their own FROM has the prefix for. When that
+    /// relation lacks the column, Oracle looks for it in an enclosing block with the same alias.
+    pub fallback: Vec<(String, String, usize)>,
 }
 
 impl Block {
@@ -163,6 +166,7 @@ pub fn blocks(cleaned: &str) -> Vec<Block> {
         b.qualified = own;
         if let Some(parent) = stack.last_mut() {
             parent.block.qualified.extend(outer);
+            parent.block.fallback.extend(b.qualified.iter().chain(&b.fallback).cloned());
         }
         out.push(b);
     };

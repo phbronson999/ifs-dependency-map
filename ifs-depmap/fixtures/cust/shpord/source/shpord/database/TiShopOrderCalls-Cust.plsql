@@ -67,7 +67,9 @@ IS
       WHERE  t.order_no = so.order_no
       AND    t.priority > 0
       AND    q.n = 1
-      AND    EXISTS (SELECT 1 FROM shop_order_tab x WHERE x.part_no = so.part_no);
+      AND    EXISTS (SELECT 1 FROM shop_order_tab x WHERE x.part_no = so.part_no)
+      -- The inner so (the table) has no priority; Oracle takes the outer so (the view).
+      AND    so.order_no IN (SELECT so.order_no FROM shop_order_tab so WHERE so.priority > 0);
    CURSOR get_named IS
       WITH shop_ord AS (SELECT 1 anything FROM dual)
       SELECT s.anything FROM shop_ord s;

@@ -193,21 +193,30 @@ fn unresolved_columns(idx: &Index, cols: &Columns, out: &mut Vec<Finding>) {
         let Ok(bytes) = std::fs::read(&idx.files[fi].abs_path) else { return Vec::new() };
         let text = sqlscope::prepare(&String::from_utf8_lossy(&bytes));
         let mut hits = Vec::new();
+        // Names an enclosing block resolves: same alias, and its relation may have the column.
+        let mut found_outside: HashSet<(String, String, usize)> = HashSet::new();
         for b in sqlscope::blocks(&text) {
+            // Two relations can share an alias; Oracle takes the one with the column.
+            let may_have = |prefix: &str, col: &str| {
+                let items: Vec<&sqlscope::FromItem> = b.from.iter().filter(|f| f.alias.as_deref().map_or(f.name == prefix, |a| a == prefix)).collect();
+                let unknown_or_has = |f: &&sqlscope::FromItem| !cols.complete.contains(&f.name) || cols.known.get(&f.name).is_some_and(|m| m.contains_key(col));
+                (!items.is_empty() && items.iter().any(unknown_or_has), items.first().map(|f| f.name.clone()))
+            };
             for (prefix, col, line) in &b.qualified {
                 if PSEUDO_COLUMNS.contains(&col.as_str()) {
                     continue;
                 }
-                // Two relations can share an alias; Oracle takes the one with the column.
-                let items: Vec<&sqlscope::FromItem> =
-                    b.from.iter().filter(|f| f.alias.as_deref().map_or(f.name == *prefix, |a| a == prefix)).collect();
-                let unknown = |f: &&sqlscope::FromItem| !cols.complete.contains(&f.name) || cols.known.get(&f.name).is_some_and(|m| m.contains_key(col));
-                if items.is_empty() || items.iter().any(unknown) {
-                    continue;
+                if let (false, Some(name)) = may_have(prefix, col) {
+                    hits.push((fi, *line, prefix.clone(), name, col.clone()));
                 }
-                hits.push((fi, *line, prefix.clone(), items[0].name.clone(), col.clone()));
+            }
+            for (prefix, col, line) in &b.fallback {
+                if may_have(prefix, col).0 {
+                    found_outside.insert((prefix.clone(), col.clone(), *line));
+                }
             }
         }
+        hits.retain(|(_, line, prefix, _, col)| !found_outside.contains(&(prefix.clone(), col.clone(), *line)));
         hits
     });
     let rel_id: HashMap<&str, &str> = idx.relations.iter().map(|r| (r.name.as_str(), r.id.as_str())).collect();
