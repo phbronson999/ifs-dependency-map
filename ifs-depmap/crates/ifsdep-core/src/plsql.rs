@@ -47,6 +47,9 @@ pub struct ParsedPlsql {
     pub methods: Vec<Method>,
     pub calls: Vec<Call>,
     pub reads: Vec<Read>,
+    /// Package-level declarations (types, constants, variables, cursors, exceptions) by name:
+    /// what `Xxx_API.Name` can refer to besides a method.
+    pub decls: Vec<(String, usize)>,
 }
 
 pub(crate) fn is_ident(c: char) -> bool {
@@ -82,6 +85,36 @@ fn decl_at_col0(line: &str) -> Option<(&'static str, &str)> {
         return None;
     }
     Some((kind, name))
+}
+
+/// A declaration on a (trimmed) line outside any method: `TYPE Name IS`, `SUBTYPE Name IS`,
+/// `CURSOR Name`, or `name CONSTANT ...` / `name EXCEPTION;` / `name Some_Type;`.
+fn package_decl(line: &str) -> Option<&str> {
+    if !line.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let (first, end) = ident_at(line, 0);
+    let start = skip_ws(line, end);
+    if start == end {
+        return None;
+    }
+    let (second, _) = ident_at(line, start);
+    if second.is_empty() || !second.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let up = first.to_ascii_uppercase();
+    if matches!(up.as_str(), "TYPE" | "SUBTYPE" | "CURSOR") {
+        return Some(second);
+    }
+    const NOT_A_NAME: &[&str] = &[
+        "BEGIN", "END", "IS", "AS", "EXCEPTION", "WHEN", "IF", "ELSE", "ELSIF", "LOOP", "FOR", "WHILE",
+        "RETURN", "PROCEDURE", "FUNCTION", "PRAGMA", "DECLARE", "LAYER", "COMPONENT", "CREATE", "PACKAGE",
+        "NULL", "OPEN", "CLOSE", "FETCH", "INSERT", "UPDATE", "DELETE", "SELECT", "MERGE", "COMMIT",
+        "ROLLBACK", "RAISE", "EXIT", "GOTO", "CASE", "WITH", "VALUES", "INTO", "FROM", "WHERE", "AND", "OR",
+        "EXECUTE", "SAVEPOINT", "LOCK", "SET", "GRANT", "ALTER", "DROP", "UNION", "ORDER", "GROUP", "HAVING",
+        "CONTINUE", "FORALL", "BULK", "USING", "THEN", "NOT", "PIPE", "OUT", "IN",
+    ];
+    (!NOT_A_NAME.contains(&up.as_str())).then_some(first)
 }
 
 /// Every `Xxx_API.Method` in the line → (PACKAGE upper-cased, Method).
@@ -251,6 +284,7 @@ pub fn parse(text: &str) -> ParsedPlsql {
     let mut guard_sets: Vec<Vec<String>> = Vec::new();
     let mut open_cond: Option<String> = None;
     let mut current: Option<usize> = None;
+    let mut in_body = false;
     // Cursors in scope, upper-cased: the package's own and the current method's. A cursor
     // named like a method of the package (`CURSOR release_order` beside `Release_Order`)
     // isn't a call to it. In the method that declares it the cursor hides the method, so the
@@ -310,7 +344,19 @@ pub fn parse(text: &str) -> ParsedPlsql {
             });
             current = Some(out.methods.len() - 1);
             method_cursors.clear();
+            in_body = true;
             continue;
+        }
+        // A method body ends at `END Name;` in column 0 (not `END IF;` and the like).
+        if in_body && line.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            let mut words = tl.split(|c: char| !is_ident(c)).filter(|w| !w.is_empty());
+            if words.next() == Some("end") && !matches!(words.next(), Some("if" | "loop" | "case")) {
+                in_body = false;
+            }
+        } else if !in_body {
+            if let Some(name) = package_decl(t) {
+                out.decls.push((name.to_string(), line_no));
+            }
         }
         let mut declared = String::new();
         if let Some(rest) = tl.strip_prefix("cursor ") {
@@ -662,6 +708,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn package_level_declarations_but_not_method_locals() {
+        let src = "layer Core;\n\n  Max_Lines CONSTANT NUMBER := 1;\nTYPE Line_Tab IS TABLE OF NUMBER;\nSUBTYPE Id IS VARCHAR2(10);\nCURSOR get_all IS SELECT 1 FROM dual;\nbad_input EXCEPTION;\ncache_ VARCHAR2(10);\n\nFUNCTION Get_It RETURN NUMBER\nIS\n   local_ NUMBER;\nBEGIN\n   IF local_ IS NULL THEN\n      NULL;\n   END IF;\n   RETURN local_;\nEND Get_It;\n\nafter_ NUMBER;\n";
+        let names: Vec<_> = parse(src).decls.into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["Max_Lines", "Line_Tab", "Id", "get_all", "bad_input", "cache_", "after_"]);
+    }
+
+    #[test]
     fn finds_table_and_view_reads() {
         let src = "PROCEDURE Release__ (order_no_ IN VARCHAR2)\nIS\n   CURSOR c IS\n      SELECT contract FROM shop_order_tab s\n      JOIN user_allowed_site_pub u ON u.contract = s.contract\n      FOR UPDATE NOWAIT;\nBEGIN\n   UPDATE shop_order_tab SET rowstate = 'Released';\n   INSERT INTO shop_order_hist_tab (order_no) VALUES (order_no_);\n   SELECT COUNT(*) INTO n_ FROM (SELECT 1 FROM dual);\n   x_ := EXTRACT(YEAR FROM date_);\nEND Release__;\n";
         let p = parse(src);
@@ -882,4 +935,4 @@ impl crate::codec::Codec for Method {
 }
 crate::codec_struct!(Call { package, method, line, in_method, guard, guards });
 crate::codec_struct!(Read { relation, line, in_method });
-crate::codec_struct!(ParsedPlsql { component, layer, methods, calls, reads });
+crate::codec_struct!(ParsedPlsql { component, layer, methods, calls, reads, decls });

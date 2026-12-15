@@ -1,0 +1,12 @@
+fragment ShopOrderUtil;
+component SHPORD;
+layer Core;
+description "Structures shared by shop order utilities";
+
+--------------------------- PROJECTION FRAGMENTS ----------------------------
+
+-- IFS generates Receipt_Line_Rec and Receipt_Line_Arr into Shop_Order_Util_API.
+structure ReceiptLine {
+   attribute OrderNo Text;
+   attribute Qty Number;
+}

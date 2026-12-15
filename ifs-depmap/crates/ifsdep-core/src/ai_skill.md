@@ -48,7 +48,7 @@ client → projection → `.plsvc`, and generated methods.
 
 Use grep, or read the file, for:
 - text inside code: message strings, comments, column names in SQL;
-- `.enumeration`, `.utility`, `.upg` and most of `.entity`, which the index doesn't read;
+- `.utility`, `.upg`, and most of `.entity` and `.enumeration`, which the index doesn't read;
 - state machine events: a client's `call Release()` on an entity's state event has no link yet,
   so don't conclude from `callers` that nothing triggers an event;
 - anything changed since the index was written (`status`).

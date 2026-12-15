@@ -23,6 +23,8 @@ pub enum FileKind {
     Storage,
     /// Install scripts (`.cre`, `.cdb`): only the tables their PL/SQL blocks create are read.
     Cre,
+    /// Enumeration model (XML): its name and value names.
+    Enumeration,
 }
 
 impl FileKind {
@@ -41,6 +43,7 @@ impl FileKind {
             "views" => Some(Self::Views),
             "storage" => Some(Self::Storage),
             "cre" | "cdb" => Some(Self::Cre),
+            "enumeration" => Some(Self::Enumeration),
             _ => None,
         }
     }
@@ -352,5 +355,5 @@ pub fn id_index(id: &str) -> usize {
     id[1..].parse().unwrap_or(usize::MAX)
 }
 
-crate::codec_enum!(FileKind { Client, Projection, Fragment, Plsvc, Plsql, DeployIni, Entity, Views, Storage, Cre });
+crate::codec_enum!(FileKind { Client, Projection, Fragment, Plsvc, Plsql, DeployIni, Entity, Views, Storage, Cre, Enumeration });
 crate::codec_enum!(Section { Client, Projection });

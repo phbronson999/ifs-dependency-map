@@ -38,6 +38,8 @@ enum Parsed {
     Deploy(DeployIni),
     Db(db::ParsedDb),
     Entity(entity::ParsedEntity),
+    /// An `.enumeration`, read by the entity parser: name, component, layer and values.
+    Enumeration(entity::ParsedEntity),
 }
 
 impl crate::codec::Codec for Parsed {
@@ -63,6 +65,10 @@ impl crate::codec::Codec for Parsed {
                 4usize.enc(w);
                 p.enc(w);
             }
+            Parsed::Enumeration(p) => {
+                5usize.enc(w);
+                p.enc(w);
+            }
         }
     }
     fn dec(r: &mut crate::codec::Reader) -> Result<Self, String> {
@@ -73,6 +79,7 @@ impl crate::codec::Codec for Parsed {
             2 => Parsed::Deploy(Codec::dec(r)?),
             3 => Parsed::Db(Codec::dec(r)?),
             4 => Parsed::Entity(Codec::dec(r)?),
+            5 => Parsed::Enumeration(Codec::dec(r)?),
             n => return Err(format!("bad parsed kind {n} in cache")),
         })
     }
@@ -92,7 +99,7 @@ pub struct RootFiles {
 const CACHE_CHUNK: usize = 1024;
 
 /// Identifies the build that wrote a cache: a cache is only read back by the same build.
-const CACHE_MAGIC: &str = concat!("ifsdep core cache ", env!("CARGO_PKG_VERSION"), " 1");
+const CACHE_MAGIC: &str = concat!("ifsdep core cache ", env!("CARGO_PKG_VERSION"), " 2");
 
 impl RootFiles {
     pub fn root(&self) -> &str {
@@ -244,6 +251,7 @@ fn parse_all(files: &[scan::Scanned], go: &(dyn Fn() -> bool + Sync), done: &(dy
             FileKind::DeployIni => Parsed::Deploy(deployini::parse(&text)),
             FileKind::Views | FileKind::Storage | FileKind::Cre => Parsed::Db(db::parse(&text)),
             FileKind::Entity => Parsed::Entity(entity::parse(&text)),
+            FileKind::Enumeration => Parsed::Enumeration(entity::parse(&text)),
         };
         Ok((p, text.lines().count()))
     };
@@ -314,7 +322,7 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
                 Parsed::Plsql(p) => (p.component.clone(), p.layer.clone()),
                 Parsed::Deploy(d) => (d.component.clone(), None),
                 Parsed::Db(d) => (None, d.layer.clone()),
-                Parsed::Entity(e) => (e.component.clone(), e.layer.clone()),
+                Parsed::Entity(e) | Parsed::Enumeration(e) => (e.component.clone(), e.layer.clone()),
             };
             let component = hdr_component
                 .or_else(|| s.path_component.clone())
@@ -453,7 +461,7 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
                     });
                 }
             }
-            Parsed::Deploy(_) | Parsed::Db(_) | Parsed::Entity(_) => {}
+            Parsed::Deploy(_) | Parsed::Db(_) | Parsed::Entity(_) | Parsed::Enumeration(_) => {}
         }
     }
 
@@ -466,6 +474,10 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
     // `<Event>__` procedure (`PromoteToAppInProgress` → `Promote_To_App_In_Progress__`, and
     // `Commit Work Package` → `Commit_Work_Package__`).
     let mut generated_reads: Vec<(usize, usize, usize)> = Vec::new(); // (object, entity file, attribute)
+    // Entity packages and what decides the members IFS generates into them beyond the
+    // template: the states of their state machine, whether the entity is a lookup, and
+    // whether a key attribute is an enumeration.
+    let mut entity_packages: HashMap<usize, (Vec<String>, bool, bool)> = HashMap::new();
     {
         let mut by_lu: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for fi in 0..idx.files.len() {
@@ -484,10 +496,31 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
         for files in by_lu.values_mut() {
             // Core first: its attributes come before the Cust ones.
             files.sort_by_key(|&f| idx.files[f].root != Layer::Core);
+        }
+        // An entity BASED_ON another gets that entity's generated methods too (25R1: JtTask is
+        // based on WorkTask, and Core calls Jt_Task_API.Get_Site and the like ~500 times).
+        let based_on: HashMap<&str, Vec<usize>> = by_lu
+            .iter()
+            .filter_map(|(lu, files)| {
+                let Parsed::Entity(e) = &parsed[files[0]] else { return None };
+                Some((lu.as_str(), by_lu.get(&e.based_on.as_ref()?.to_ascii_uppercase())?.clone()))
+            })
+            .collect();
+        for (lu_key, own) in &by_lu {
+            let mut files = own.clone();
+            files.extend(based_on.get(lu_key.as_str()).into_iter().flatten().copied());
             let Parsed::Entity(base) = &parsed[files[0]] else { continue };
             let (lu, lu_line) = base.name.clone().expect("grouped by name");
             let Some(&pu) = unit_map.get(&(UnitKind::Package, plsql::package_name(&lu).to_ascii_uppercase())) else { continue };
             let unit_id = idx.units[pu].id.clone();
+            let (states, lookup, enum_key) = entity_packages.entry(pu).or_default();
+            *lookup |= base.implementation.as_deref() == Some("lookup");
+            for &f in files.iter() {
+                if let Parsed::Entity(e) = &parsed[f] {
+                    states.extend(e.states.iter().cloned());
+                    *enum_key |= e.attributes.iter().any(|a| a.key && a.enumeration);
+                }
+            }
             let declared = declared_in.get(&unit_id).unwrap_or(&none);
             let mut made: HashSet<String> = HashSet::new();
             // A per-attribute getter exists next to a hand-written method of the same name: they
@@ -522,22 +555,24 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
             for &f in files.iter() {
                 let Parsed::Entity(e) = &parsed[f] else { continue };
                 for (event, line) in &e.events {
-                    let words: String = event.split_whitespace().map(|w| {
-                        let mut c = w.chars();
-                        c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default()
-                    }).collect();
-                    add(&mut idx, "procedure", format!("{}__", plsql::snake_name(&words)), f, *line, false);
+                    add(&mut idx, "procedure", format!("{}__", plsql::snake_name(&capitalized_words(event))), f, *line, false);
                 }
                 for (ai, a) in e.attributes.iter().enumerate() {
                     if a.name.is_empty() || !a.public || a.exclude_get {
                         continue;
                     }
-                    let getter = add(&mut idx, "function", format!("Get_{}", plsql::snake_name(&a.name)), f, a.line, true);
+                    let name = a.get_method.clone().unwrap_or_else(|| generated_name(format!("Get_{}", plsql::snake_name(&a.name)), ""));
+                    let getter = add(&mut idx, "function", name, f, a.line, true);
                     // Also for a LOOKUP with an ENUMERATION_NAME (25R1: Core calls 46 of these
                     // and none is hand-written, e.g. Company_API.Get_Country_Db).
                     let lookup = a.datatype.as_deref() == Some("LOOKUP") && a.enumeration_name.is_some();
                     if a.enumeration || lookup {
-                        add(&mut idx, "function", format!("Get_{}_Db", plsql::snake_name(&a.name)), f, a.line, true);
+                        let name = a.get_method_db.clone().unwrap_or_else(|| generated_name(format!("Get_{}", plsql::snake_name(&a.name)), "_Db"));
+                        add(&mut idx, "function", name, f, a.line, true);
+                    }
+                    // LONG_TEXT and BINARY attributes are written with a generated Write_<Attr>__.
+                    if matches!(a.datatype.as_deref(), Some("LONG_TEXT" | "BINARY")) {
+                        add(&mut idx, "procedure", generated_name(format!("Write_{}", plsql::snake_name(&a.name)), "__"), f, a.line, true);
                     }
                     if a.implementation.is_some() {
                         for o in [get, getter].into_iter().flatten() {
@@ -664,7 +699,7 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
                     push_edge(&mut edges, e);
                 }
             }
-            Parsed::Deploy(_) | Parsed::Db(_) | Parsed::Entity(_) => {}
+            Parsed::Deploy(_) | Parsed::Db(_) | Parsed::Entity(_) | Parsed::Enumeration(_) => {}
         }
     }
 
@@ -1041,6 +1076,107 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
         }
     }
 
+    // What `Xxx_API.Name` can be besides an indexed method: the package's own package-level
+    // declarations, and what IFS generates into entity packages (see ENTITY_TEMPLATE).
+    let mut package_names: HashMap<usize, HashSet<String>> = HashMap::new();
+    for (fi, p) in parsed.iter().enumerate() {
+        let Parsed::Plsql(p) = p else { continue };
+        let Some(u) = file_unit(&idx, fi) else { continue };
+        package_names.entry(u).or_default().extend(p.decls.iter().map(|(n, _)| n.to_ascii_uppercase()));
+    }
+    // Every package (entity, utility or enumeration) gets these constants and Init.
+    for (u, unit) in idx.units.iter().enumerate() {
+        if unit.kind == UnitKind::Package {
+            package_names.entry(u).or_default().extend(["LU_NAME_", "LU_TYPE_", "MODULE_", "INIT"].map(String::from));
+        }
+    }
+    for (&u, (states, lookup, enum_key)) in &entity_packages {
+        let names = package_names.entry(u).or_default();
+        names.extend(ENTITY_TEMPLATE.iter().chain(ENTITY_PRIVATE).map(|s| s.to_string()));
+        names.extend(GENERATED_METHODS.iter().map(|s| s.to_ascii_uppercase()));
+        if *lookup {
+            names.extend(ENUMERATION_TEMPLATE.iter().map(|s| s.to_string()));
+        }
+        if *enum_key {
+            names.extend(["EXIST_DB", "EXISTS_DB"].map(String::from));
+        }
+        if !states.is_empty() {
+            names.extend(STATE_TEMPLATE.iter().map(|s| s.to_string()));
+            names.extend(states.iter().filter(|s| !s.starts_with('{')).map(|s| format!("DB_{}", state_constant(s))));
+        }
+    }
+    // Enumeration packages, by upper-cased package name: what IFS generates into each. Most
+    // have no .plsql, so no unit.
+    let mut enumerations: HashMap<String, HashSet<String>> = HashMap::new();
+    for p in &parsed {
+        let Parsed::Enumeration(e) = p else { continue };
+        let Some((name, _)) = &e.name else { continue };
+        let names = enumerations.entry(plsql::package_name(name).to_ascii_uppercase()).or_default();
+        names.extend(ENUMERATION_TEMPLATE.iter().map(|s| s.to_string()));
+        names.extend(e.values.iter().map(|v| format!("DB_{}", db_constant(&v.0, &v.1))));
+        // Each subset S: Enumerate_S, Exist_S, Exists_S, and their _Db / _L (or _List) forms.
+        for s in &e.subsets {
+            let s = plsql::snake_name_grouped(s).to_ascii_uppercase();
+            for verb in ["ENUMERATE", "EXIST", "EXISTS"] {
+                for suffix in ["", "_DB", "_L", "_L_DB", "_LIST", "_LIST_DB"] {
+                    names.insert(format!("{verb}_{s}{suffix}"));
+                }
+            }
+        }
+    }
+    for (pkg, names) in &enumerations {
+        if let Some(&u) = unit_map.get(&(UnitKind::Package, pkg.clone())) {
+            package_names.entry(u).or_default().extend(names.iter().cloned());
+        }
+    }
+    // A fragment's structures become `<Structure>_Rec` and `<Structure>_Arr` types in the
+    // package named after the fragment (25R1: FiscalNoteEventsUtil.fragment's EventLine is
+    // Fiscal_Note_Events_Util_API.Event_Line_Arr).
+    for o in idx.objects.iter().filter(|o| o.kind == "structure") {
+        let fu = &idx.units[id_index(&o.unit)];
+        if fu.kind != UnitKind::Fragment {
+            continue;
+        }
+        let Some(&u) = unit_map.get(&(UnitKind::Package, plsql::package_name(&fu.name).to_ascii_uppercase())) else { continue };
+        let s = plsql::snake_name_grouped(&o.name).to_ascii_uppercase();
+        package_names.entry(u).or_default().extend([format!("{s}_REC"), format!("{s}_ARR")]);
+    }
+    // Methods per package unit, for "did you mean".
+    let mut unit_methods: HashMap<&str, Vec<&str>> = HashMap::new();
+    for o in idx.objects.iter().filter(|o| o.section.is_none()) {
+        unit_methods.entry(o.unit.as_str()).or_default().push(o.name.as_str());
+    }
+    let mut unresolved_calls: Vec<Finding> = Vec::new();
+    // A call to a package in the index that names nothing in it. Packages the index doesn't
+    // have (enumerations, components outside the folders) aren't reported.
+    let unresolved_call = |c: &plsql::Call, fi: usize, layer: Layer| -> Option<Finding> {
+        if c.package.is_empty() {
+            return None;
+        }
+        let up = c.method.to_ascii_uppercase();
+        let from = idx.files[fi].unit.clone().unwrap_or_default();
+        let close = match unit_map.get(&(UnitKind::Package, c.package.clone())) {
+            Some(&u) => {
+                if layer == Layer::Core && idx.units[u].origin != Layer::Core
+                    || package_names.get(&u).is_some_and(|n| n.contains(&up))
+                {
+                    return None;
+                }
+                let methods = unit_methods.get(idx.units[u].id.as_str()).into_iter().flatten().map(|m| m.to_string());
+                let generated = package_names.get(&u).into_iter().flatten().map(|n| display_name(n));
+                closest(&c.method, methods.chain(generated))
+            }
+            None => {
+                let names = enumerations.get(&c.package)?;
+                if names.contains(&up) {
+                    return None;
+                }
+                closest(&c.method, names.iter().map(|n| display_name(n)))
+            }
+        };
+        Some(unresolved_call_finding(&idx, fi, c.line, &from, &c.package, &c.method, close.as_deref()))
+    };
+
     // Method → method calls and method → table/view, aggregated per pair.
     for fi in 0..idx.files.len() {
         let Parsed::Plsql(p) = &parsed[fi] else { continue };
@@ -1053,7 +1189,12 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
             } else {
                 package_method(&format!("{}.{}", c.package, c.method), layer)
             };
-            let Some(to) = to else { continue };
+            let Some(to) = to else {
+                if let Some(f) = unresolved_call(c, fi, layer) {
+                    unresolved_calls.push(f);
+                }
+                continue;
+            };
             if to == from {
                 continue;
             }
@@ -1268,6 +1409,7 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
     report("Checking rules", 0, 0);
     // 7. Findings.
     let mut findings = unresolved;
+    findings.extend(unresolved_calls);
     findings.extend(analyze::run(&idx, &cols));
     let mut inputs = datatypes::Inputs { entities: Vec::new(), views: Vec::new(), tables: Vec::new() };
     for (fi, p) in parsed.iter().enumerate() {
@@ -1351,5 +1493,200 @@ fn unresolved_finding(idx: &Index, file: usize, line: usize, what: &str, name: &
         diff: None,
         upgrade: false,
         involves_cust: false,
+    }
+}
+
+/// A generated method name as IFS writes it: at most 30 characters, cut before the suffix
+/// (`Get_Plan_Manuf_Sup_On_Due_Date` + `_Db` → `Get_Plan_Manuf_Sup_On_Due_D_Db`).
+fn generated_name(stem: String, suffix: &str) -> String {
+    const MAX: usize = 30;
+    if stem.len() + suffix.len() <= MAX {
+        return stem + suffix;
+    }
+    let keep = MAX.saturating_sub(suffix.len()).min(stem.len());
+    stem[..keep].to_string() + suffix
+}
+
+/// What IFS generates into every entity package besides the per-attribute getters, from the
+/// entity template (25R1): methods, types and constants.
+const ENTITY_TEMPLATE: &[&str] = &[
+    "BOOLEAN_ARR", "BOOLEAN_ART", "CRUD_CREATE__", "CRUD_DEFAULT__", "CRUD_DELETE__", "CRUD_UPDATE__",
+    "DES_OBJID_ARR", "EMPTY_ART", "ENTITY_DEC", "ENTITY_DRR", "ENTITY_PROJECTION_NAME_", "ENTITY_SMALL_DEC",
+    "ENTITY_SMALL_DRR", "EXIST", "EXISTS", "GET", "GET_BY_ROWKEY", "GET_KEY_BY_ROWKEY", "GET_OBJKEY", "INIT",
+    "LOCK__", "LU_NAME_", "LU_TYPE_", "MODIFY__", "MODULE_", "NEW__", "NUMBER_ARR", "PUBLIC_REC", "REMOVE__",
+    "ROWKEY_EXIST", "STREAM_DATA_ARR", "STREAM_DATA_REC", "STREAM_INFO_REC", "STREAM_TEXT_DATA_REC", "TEXT_ARR",
+];
+
+/// `Commit Work Package` → `CommitWorkPackage` (each word capitalized, then joined).
+fn capitalized_words(s: &str) -> String {
+    s.split_whitespace()
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default()
+        })
+        .collect()
+}
+
+/// The constant IFS generates for an enumeration value: its `CONSTANT_NAME`, else its name in
+/// upper snake case with capitals kept together (`DualPOReceipt` → `DUAL_PO_RECEIPT`,
+/// `MACHINEGROUP` stays).
+fn db_constant(name: &str, constant: &str) -> String {
+    if !constant.is_empty() {
+        return constant.to_ascii_uppercase();
+    }
+    plsql::snake_name_grouped(name).to_ascii_uppercase()
+}
+
+/// The constant IFS generates for a state: split before every capital, like event names
+/// (`PO Created` → `P_O_CREATED`), except that a name with no lower-case letter stays as it
+/// is (`WORKSTARTED`).
+fn state_constant(name: &str) -> String {
+    if !name.chars().any(|c| c.is_ascii_lowercase()) {
+        return name.split_whitespace().collect::<Vec<_>>().join("_").to_ascii_uppercase();
+    }
+    plsql::snake_name(&capitalized_words(name)).to_ascii_uppercase()
+}
+
+/// What IFS generates into every enumeration package besides `DB_<VALUE>` (25R1).
+const ENUMERATION_TEMPLATE: &[&str] = &[
+    "DB_VALUE_TO_IDENTIFIER", "DECODE", "DECODE_LIST", "ENCODE", "ENCODE_LIST", "ENUMERATE",
+    "ENUMERATE_CLIENT_AND_DB", "ENUMERATE_DB", "EXIST", "EXISTS", "EXISTS_DB", "EXISTS_LIST", "EXISTS_LIST_DB",
+    "EXIST_DB", "EXIST_LIST", "EXIST_LIST_DB", "GET_CLIENT_VALUE", "GET_DB_VALUE", "IDENTIFIER_TO_DB_VALUE",
+    "INIT", "LANGUAGE_REFRESHED", "LU_NAME_", "LU_TYPE_", "MODULE_",
+];
+
+/// Private methods IFS generates into entity packages that the package's own code calls
+/// qualified (`Customer_Order_API.New___`), besides GENERATED_METHODS.
+const ENTITY_PRIVATE: &[&str] = &[
+    "NEW___", "MODIFY___", "REMOVE___", "GET_OBJECT_BY_KEYS___", "GET_OBJECT_BY_ID___", "GET_ID_VERSION_BY_KEYS___",
+    "LOCK_BY_KEYS___", "LOCK_BY_ID___", "CHECK_VALIDITY___",
+];
+
+/// What a state machine adds to the entity package, besides `DB_<STATE>` and `<Event>__`.
+const STATE_TEMPLATE: &[&str] = &[
+    "GET_STATE", "GET_OBJSTATE", "FINITE_STATE_DECODE", "FINITE_STATE_DECODE__", "FINITE_STATE_ENCODE__",
+    "FINITE_STATE_EVENTS__", "FINITE_STATE_INIT_", "ENUMERATE_EVENTS__", "ENUMERATE_STATES__",
+    "ENUMERATE_STATES_DB__",
+];
+
+/// Edit distance, case-insensitive, for "did you mean".
+fn distance(a: &str, b: &str) -> usize {
+    let a: Vec<u8> = a.bytes().map(|c| c.to_ascii_uppercase()).collect();
+    let b: Vec<u8> = b.bytes().map(|c| c.to_ascii_uppercase()).collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, &ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, &cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(ca != cb)).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// The closest of `names` to `wanted`, if it's close enough to be a likely typo.
+fn closest(wanted: &str, names: impl Iterator<Item = String>) -> Option<String> {
+    let limit = (wanted.len() / 4).clamp(1, 4);
+    names
+        .map(|n| (distance(wanted, &n), n))
+        .filter(|(d, _)| *d <= limit)
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+        .map(|(_, n)| n)
+}
+
+/// An upper-cased generated name as IFS spells it: `GET_OBJSTATE` → `Get_Objstate`,
+/// `LU_NAME_` → `lu_name_`; `DB_` constants stay upper-case.
+fn display_name(upper: &str) -> String {
+    if upper.starts_with("DB_") {
+        return upper.to_string();
+    }
+    if upper.ends_with('_') && !upper.ends_with("__") {
+        return upper.to_ascii_lowercase();
+    }
+    upper
+        .split('_')
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map(|f| f.to_string() + &c.as_str().to_ascii_lowercase()).unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+fn unresolved_call_finding(idx: &Index, file: usize, line: usize, from: &str, package: &str, method: &str, close: Option<&str>) -> Finding {
+    let f = &idx.files[file];
+    let pkg = plsql_case(package);
+    Finding {
+        id: String::new(),
+        severity: Severity::Warning,
+        rule: "UNRESOLVED_CALL".into(),
+        title: format!("{pkg}.{method} not found"),
+        message: format!(
+            "{} calls {pkg}.{method}, but {pkg} has no method, type, constant or variable named {method} in either indexed folder. Oracle will report it when the package is deployed.",
+            f.rel_path
+        ),
+        nodes: vec![from.to_string()],
+        edges: vec![],
+        location: Some(Location { file, line }),
+        suggestion: Some(Suggestion {
+            summary: match close {
+                Some(c) => format!("Did you mean {pkg}.{c}?"),
+                None => format!("Check the name against {pkg} (`unit {pkg}` lists its methods)."),
+            },
+            snippet: None,
+            target: None,
+        }),
+        evidence: vec![],
+        diff: None,
+        upgrade: false,
+        involves_cust: false,
+    }
+}
+
+/// `CUSTOMER_ORDER_API` → `Customer_Order_API`.
+fn plsql_case(package: &str) -> String {
+    let mut out = String::new();
+    for (i, w) in package.split('_').enumerate() {
+        if i > 0 {
+            out.push('_');
+        }
+        if w.eq_ignore_ascii_case("API") {
+            out.push_str("API");
+        } else {
+            let mut c = w.chars();
+            if let Some(f) = c.next() {
+                out.push(f.to_ascii_uppercase());
+                out.extend(c.map(|c| c.to_ascii_lowercase()));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_names_follow_ifs() {
+        assert_eq!(generated_name("Get_Plan_Manuf_Sup_On_Due_Date".into(), "_Db"), "Get_Plan_Manuf_Sup_On_Due_D_Db");
+        assert_eq!(generated_name("Get_Order_No".into(), ""), "Get_Order_No");
+        assert_eq!(db_constant("DualPOReceipt", ""), "DUAL_PO_RECEIPT");
+        assert_eq!(db_constant("MACHINEGROUP", ""), "MACHINEGROUP");
+        assert_eq!(db_constant("PurchasedRaw", "PURCHASED__RAW_"), "PURCHASED__RAW_");
+        assert_eq!(state_constant("PO Created"), "P_O_CREATED");
+        assert_eq!(state_constant("Partially Delivered"), "PARTIALLY_DELIVERED");
+        assert_eq!(state_constant("WORKSTARTED"), "WORKSTARTED");
+        assert_eq!(display_name("GET_OBJSTATE"), "Get_Objstate");
+        assert_eq!(display_name("FINITE_STATE_DECODE__"), "Finite_State_Decode__");
+        assert_eq!(display_name("LU_NAME_"), "lu_name_");
+        assert_eq!(display_name("DB_RELEASED"), "DB_RELEASED");
+    }
+
+    #[test]
+    fn suggests_only_close_names() {
+        let names = || ["Get_Objstate", "Get_State", "Exist"].map(String::from).into_iter();
+        assert_eq!(closest("Get_Objstat", names()).as_deref(), Some("Get_Objstate"));
+        assert_eq!(closest("Remove_It", names()), None);
     }
 }
