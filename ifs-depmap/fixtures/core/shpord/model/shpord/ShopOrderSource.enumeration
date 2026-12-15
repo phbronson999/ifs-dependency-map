@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ENUMERATION xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="urn:ifsworld-com:schemas:enumeration_enumeration">
+   <NAME>ShopOrderSource</NAME>
+   <COMPONENT>SHPORD</COMPONENT>
+   <VALUES>
+      <VALUE>
+         <CODE_GENERATION_PROPERTIES>
+            <CODE_GENERATION_PROPERTIES>
+               <DB_VALUE>MANUF</DB_VALUE>
+               <CLIENT_VALUE>Manufactured</CLIENT_VALUE>
+            </CODE_GENERATION_PROPERTIES>
+         </CODE_GENERATION_PROPERTIES>
+         <NAME>Manufactured</NAME>
+      </VALUE>
+      <VALUE>
+         <CODE_GENERATION_PROPERTIES>
+            <CODE_GENERATION_PROPERTIES>
+               <DB_VALUE>DUAL</DB_VALUE>
+               <CLIENT_VALUE>Dual PO Receipt</CLIENT_VALUE>
+            </CODE_GENERATION_PROPERTIES>
+         </CODE_GENERATION_PROPERTIES>
+         <NAME>DualPOReceipt</NAME>
+      </VALUE>
+      <VALUE>
+         <CODE_GENERATION_PROPERTIES>
+            <CODE_GENERATION_PROPERTIES>
+               <DB_VALUE>3</DB_VALUE>
+               <CLIENT_VALUE>Purchased (raw)</CLIENT_VALUE>
+               <CONSTANT_NAME>PURCHASED__RAW_</CONSTANT_NAME>
+            </CODE_GENERATION_PROPERTIES>
+         </CODE_GENERATION_PROPERTIES>
+         <NAME>PurchasedRaw</NAME>
+      </VALUE>
+   </VALUES>
+   <SUBSETS>
+      <SUBSET>
+         <VALUES>
+            <SUBSET_VALUE>
+               <NAME>Manufactured</NAME>
+            </SUBSET_VALUE>
+         </VALUES>
+      </SUBSET>
+      <SUBSET>
+         <NAME>External</NAME>
+         <VALUES>
+            <SUBSET_VALUE>
+               <NAME>DualPOReceipt</NAME>
+            </SUBSET_VALUE>
+            <SUBSET_VALUE>
+               <NAME>PurchasedRaw</NAME>
+            </SUBSET_VALUE>
+         </VALUES>
+      </SUBSET>
+   </SUBSETS>
+</ENUMERATION>

@@ -27,6 +27,10 @@ pub struct Attribute {
     pub key: bool,
     /// `DB_SQL_IMPLEMENTATION`: the expression a derived attribute is computed with.
     pub implementation: Option<String>,
+    /// `DB_GET_METHOD_NAME` / `DB_GET_METHOD_NAME_DB`: the names of its getters when they
+    /// aren't the usual `Get_<Attr>` / `Get_<Attr>_Db`.
+    pub get_method: Option<String>,
+    pub get_method_db: Option<String>,
 }
 
 const ATTRIBUTE_CODEGEN: &str = "ENTITY/ATTRIBUTES/ATTRIBUTE/CODE_GENERATION_PROPERTIES/CODE_GENERATION_PROPERTIES/";
@@ -81,6 +85,16 @@ pub struct ParsedEntity {
     /// State machine events (`STATES/STATE/TRANSITIONS/TRANSITION/EVENT`) and their lines, once
     /// each. IFS generates a `<Event>__` procedure for each into the LU's package.
     pub events: Vec<(String, usize)>,
+    /// State machine states (`STATES/STATE/NAME`). IFS generates a `DB_<STATE>` constant for each.
+    pub states: Vec<String>,
+    /// In an `.enumeration` (read with the same parser): its values (`VALUES/VALUE/NAME`) and
+    /// their `CONSTANT_NAME` code generation property (empty when not set). IFS generates a
+    /// `DB_<constant>` constant for each.
+    pub values: Vec<(String, String)>,
+    /// In an `.enumeration`: its subsets (`SUBSETS/SUBSET/NAME`; `All` for the one without a name).
+    pub subsets: Vec<String>,
+    /// `BASED_ON`: the entity whose attributes this one shares (its getters are generated here too).
+    pub based_on: Option<String>,
 }
 
 const CODEGEN: &str = "ENTITY/CODE_GENERATION_PROPERTIES/CODE_GENERATION_PROPERTIES/";
@@ -113,6 +127,12 @@ pub fn parse(text: &str) -> ParsedEntity {
             continue;
         }
         path.push(name);
+        if path == ["ENUMERATION", "VALUES", "VALUE"] {
+            out.values.push(Default::default());
+        }
+        if path == ["ENUMERATION", "SUBSETS", "SUBSET"] {
+            out.subsets.push("All".into());
+        }
         if path == ["ENTITY", "ATTRIBUTES", "ATTRIBUTE"] {
             out.attributes.push(Attribute::default());
         }
@@ -133,9 +153,38 @@ pub fn parse(text: &str) -> ParsedEntity {
         let value = value.to_string();
         let joined = path.join("/");
         match joined.as_str() {
-            "ENTITY/NAME" => out.name = Some((value, line)),
-            "ENTITY/COMPONENT" => out.component = Some(value.to_ascii_uppercase()),
-            "ENTITY/LAYER" => out.layer = Some(value),
+            "ENTITY/NAME" | "ENUMERATION/NAME" => out.name = Some((value, line)),
+            "ENTITY/COMPONENT" | "ENUMERATION/COMPONENT" => out.component = Some(value.to_ascii_uppercase()),
+            "ENTITY/LAYER" | "ENUMERATION/LAYER" => out.layer = Some(value),
+            "ENTITY/BASED_ON" => out.based_on = Some(value),
+            "ENUMERATION/SUBSETS/SUBSET/NAME" => {
+                if let Some(s) = out.subsets.last_mut() {
+                    *s = value;
+                }
+            }
+            // `ActiveHiddenBlocked` and the like: a state machine with those states and a
+            // `Set_<State>__` event for each (not `DateInterval`).
+            "ENTITY/VALIDITY" if value != "DateInterval" => {
+                let mut word = String::new();
+                for c in value.chars().chain(std::iter::once('A')) {
+                    if c.is_ascii_uppercase() && !word.is_empty() {
+                        out.events.push((format!("Set {word}"), line));
+                        out.states.push(std::mem::take(&mut word));
+                    }
+                    word.push(c);
+                }
+            }
+            "ENUMERATION/VALUES/VALUE/NAME" => {
+                if let Some(v) = out.values.last_mut() {
+                    v.0 = value;
+                }
+            }
+            "ENUMERATION/VALUES/VALUE/CODE_GENERATION_PROPERTIES/CODE_GENERATION_PROPERTIES/CONSTANT_NAME" => {
+                if let Some(v) = out.values.last_mut() {
+                    v.1 = value;
+                }
+            }
+            "ENTITY/STATES/STATE/NAME" => out.states.push(value),
             "ENTITY/STATES/STATE/TRANSITIONS/TRANSITION/EVENT" => {
                 if !out.events.iter().any(|(e, _)| *e == value) {
                     out.events.push((value, line));
@@ -209,6 +258,8 @@ pub fn parse(text: &str) -> ParsedEntity {
                     match &p[ATTRIBUTE_CODEGEN.len()..] {
                         "DB_SQL_IMPLEMENTATION" => a.implementation = Some(unescape(&value)),
                         "EXCLUDE_GET_METHOD" => a.exclude_get = value.eq_ignore_ascii_case("true"),
+                        "DB_GET_METHOD_NAME" => a.get_method = Some(value),
+                        "DB_GET_METHOD_NAME_DB" => a.get_method_db = Some(value),
                         _ => {}
                     }
                 }
@@ -227,6 +278,54 @@ pub fn parse(text: &str) -> ParsedEntity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_what_decides_generated_members() {
+        let entity = r#"<ENTITY>
+   <ATTRIBUTES>
+      <ATTRIBUTE>
+         <CODE_GENERATION_PROPERTIES>
+            <CODE_GENERATION_PROPERTIES>
+               <DB_GET_METHOD_NAME_DB>Get_Short_Db</DB_GET_METHOD_NAME_DB>
+            </CODE_GENERATION_PROPERTIES>
+         </CODE_GENERATION_PROPERTIES>
+         <NAME>SomeVeryLongAttributeName</NAME>
+      </ATTRIBUTE>
+   </ATTRIBUTES>
+   <NAME>Example</NAME>
+   <VALIDITY>ActiveHiddenBlocked</VALIDITY>
+   <BASED_ON>OtherExample</BASED_ON>
+</ENTITY>"#;
+        let e = parse(entity);
+        assert_eq!(e.attributes[0].get_method_db.as_deref(), Some("Get_Short_Db"));
+        assert_eq!(e.states, ["Active", "Hidden", "Blocked"]);
+        let events: Vec<_> = e.events.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(events, ["Set Active", "Set Hidden", "Set Blocked"]);
+        assert_eq!(e.based_on.as_deref(), Some("OtherExample"));
+        assert!(parse("<ENTITY><VALIDITY>DateInterval</VALIDITY></ENTITY>").states.is_empty());
+
+        let enumeration = r#"<ENUMERATION>
+   <NAME>ExampleKind</NAME>
+   <VALUES>
+      <VALUE><NAME>First</NAME></VALUE>
+      <VALUE>
+         <CODE_GENERATION_PROPERTIES><CODE_GENERATION_PROPERTIES>
+            <CONSTANT_NAME>SECOND__X_</CONSTANT_NAME>
+         </CODE_GENERATION_PROPERTIES></CODE_GENERATION_PROPERTIES>
+         <NAME>Second</NAME>
+      </VALUE>
+   </VALUES>
+   <SUBSETS>
+      <SUBSET><VALUES><SUBSET_VALUE><NAME>First</NAME></SUBSET_VALUE></VALUES></SUBSET>
+      <SUBSET><NAME>Some</NAME></SUBSET>
+   </SUBSETS>
+</ENUMERATION>"#;
+        let e = parse(enumeration);
+        assert_eq!(e.name.as_ref().map(|n| n.0.as_str()), Some("ExampleKind"));
+        assert_eq!(e.values, [("First".to_string(), String::new()), ("Second".into(), "SECOND__X_".into())]);
+        assert_eq!(e.subsets, ["All", "Some"]);
+        assert!(e.attributes.is_empty() && e.states.is_empty());
+    }
 
     #[test]
     fn reads_names_from_the_right_elements() {
@@ -317,7 +416,7 @@ mod tests {
     }
 }
 
-crate::codec_struct!(Attribute { name, line, derived, enumeration, datatype, enumeration_name, length, public, exclude_get, key, implementation });
+crate::codec_struct!(Attribute { name, line, derived, enumeration, datatype, enumeration_name, length, public, exclude_get, key, implementation, get_method, get_method_db });
 crate::codec_struct!(UseDefinition { column, alias, line });
 crate::codec_struct!(Association { name, line, to_entity, on, uses });
-crate::codec_struct!(ParsedEntity { attributes, associations, name, component, layer, table, view, implementation, events });
+crate::codec_struct!(ParsedEntity { attributes, associations, name, component, layer, table, view, implementation, events, states, values, subsets, based_on });

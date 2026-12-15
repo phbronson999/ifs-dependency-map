@@ -44,7 +44,7 @@ fn object_in<'a>(idx: &'a Index, layer: Layer, unit: &str, name: &str) -> &'a Ob
 #[test]
 fn indexes_everything() {
     let idx = fixtures();
-    assert_eq!(idx.stats.files, 54);
+    assert_eq!(idx.stats.files, 58);
     let shpord = idx.components.iter().find(|c| c.name == "SHPORD").unwrap();
     assert_eq!(shpord.description.as_deref(), Some("Shop Order"));
     assert!(idx.notes.is_empty(), "{:?}", idx.notes);
@@ -373,9 +373,38 @@ fn unresolved_include() {
 }
 
 #[test]
+fn unresolved_calls_are_only_the_misspelled_names() {
+    let idx = fixtures();
+    let mut got: Vec<(usize, String, Option<String>)> = findings(&idx, "UNRESOLVED_CALL")
+        .iter()
+        .map(|f| {
+            let loc = f.location.as_ref().unwrap();
+            assert!(idx.files[loc.file].rel_path.ends_with("TiShopOrderCalls-Cust.plsql"));
+            assert!(f.involves_cust);
+            (loc.line, f.title.clone(), f.suggestion.as_ref().map(|s| s.summary.clone()))
+        })
+        .collect();
+    got.sort();
+    let did_you_mean = |s: &str| Some(format!("Did you mean {s}?"));
+    assert_eq!(
+        got,
+        vec![
+            (36, "Shop_Order_API.Get_Objstat not found".into(), did_you_mean("Shop_Order_API.Get_Objstate")),
+            (39, "Shop_Order_Source_API.DB_DUAL_P_O_RECEIPT not found".into(), did_you_mean("Shop_Order_Source_API.DB_DUAL_PO_RECEIPT")),
+            (39, "Shop_Order_Util_API.Get_Reciept_Count not found".into(), did_you_mean("Shop_Order_Util_API.Get_Receipt_Count")),
+            (
+                42,
+                "Shop_Order_Util_API.Local_Count not found".into(),
+                Some("Check the name against Shop_Order_Util_API (`unit Shop_Order_Util_API` lists its methods).".into())
+            ),
+        ]
+    );
+}
+
+#[test]
 fn total_findings_are_exactly_the_planted_ones() {
     let idx = fixtures();
-    assert_eq!(idx.findings.len(), 20);
+    assert_eq!(idx.findings.len(), 24);
 }
 
 #[test]

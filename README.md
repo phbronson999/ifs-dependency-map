@@ -45,6 +45,7 @@ No Rust or Node is needed. The `.msi` there does the same for managed installs.
 | `LAYER_MISMATCH` | warning | `layer Cust;` in the Core folder, or `layer Core;` in the Cust folder. |
 | `OVERRIDE_NO_BASE` | warning / info | `@Override`/`@Overtake` with nothing to layer over (info for projection entities, whose base may be an LU `.entity`). |
 | `UNRESOLVED_INCLUDE` / `UNRESOLVED_PROJECTION` | warning | Name not found in either folder. |
+| `UNRESOLVED_CALL` | warning | `Xxx_API.Name` where the package is indexed but has no such method, type, constant or variable: not hand-written, not declared at package level, and not one IFS generates (getters, state machine and template methods, `DB_` constants, enumeration and subset methods, fragment structure types). Oracle only reports these when the package is deployed. Suggests the closest name. Packages the index doesn't have aren't checked. On 25R1 Core about 270 of some 850,000 calls are still reported, from generated code the index doesn't model yet. |
 | `COLUMN_AMBIGUOUS` | error | A Cust attribute (or Cust `@Override VIEW` column) gives a view or table a column that a query uses without an alias prefix, while another relation in the same FROM already has it: the query no longer compiles (ORA-00918). Only SQL in `.plsql`, `.plsvc` and `.views` files is checked. |
 | `DATATYPE_MISMATCH` | error / warning | A derived attribute's declared `DATATYPE` / `LENGTH` doesn't match where its value comes from, followed through `DB_SQL_IMPLEMENTATION`, an association's `USE_DEFINITION` or the LU's hand-written view, then function `RETURN` types, `%TYPE`s, table columns and entity attributes. Error when the type differs (a number column filled with text fails with ORA-06502), warning when the declared length is shorter. A public attribute is a field of the generated `Get()`'s record, so the finding counts every caller of `Get()` and shows a path to it from a view. |
 | `BASE_CHANGED` | error / warning / info | With a previous Core: the Core declaration an `@Override` / `@Overtake` (or Cust `@Override VIEW`) layers over changed. Shows the diff of just that declaration. Error when its signature changed and yours still has the old one; warning under an `@Overtake` (your copy replaces IFS's new code); info otherwise. |
@@ -82,7 +83,7 @@ The Objects view follows these links downward as far as they go:
 | action/function → .plsvc method | IFS naming: `ReleaseOrder` → `Release_Order___` |
 | method → method | `Xxx_API.Method(...)`, same-package `Method___(...)`, and `fetch = "Xxx_API.M(...)"` |
 | override → base | `@Override` / `@Overtake` |
-| call → generated method | `Xxx_API.Get()`, `Get_<Attr>()` and `Get_<Attr>_Db()` are generated from the LU's `.entity` (public attributes, unless `EXCLUDE_GET_METHOD`); they point at the entity and call what their derived attributes' implementations call. A getter and a hand-written method of the same name are overloads |
+| call → generated method | `Xxx_API.Get()`, `Get_<Attr>()` and `Get_<Attr>_Db()` are generated from the LU's `.entity` (public attributes, unless `EXCLUDE_GET_METHOD`; named by `DB_GET_METHOD_NAME` / `DB_GET_METHOD_NAME_DB` when set, else cut to 30 characters before `_Db`; also for the attributes of the entity it is `BASED_ON`), and `Write_<Attr>__()` for `LONG_TEXT` and `BINARY` attributes; they point at the entity and call what their derived attributes' implementations call. A getter and a hand-written method of the same name are overloads |
 | entity/query/method → table or view | `from = "view"`, `FROM` / `JOIN` / `UPDATE` / `INSERT INTO` in SQL (including `FROM a x, b y` lists; `WITH` names are left out) |
 | view → table or view, method | the view's `SELECT` in a `.views` file |
 | generated view → generated table | the `.entity`: the LU name in snake case (every capital starts a word: `JobKPI` → `JOB_K_P_I`), plus `_TAB`, unless `DB_VIEW_NAME` / `DB_TABLE_NAME` rename them (none for `abstract` LUs) |
@@ -222,7 +223,7 @@ declaration each name refers to.
 
 Use grep, or read the file, for:
 - **text inside code:** message strings, comments, column names in SQL;
-- **files the index doesn't read:** `.enumeration`, `.utility`, `.upg` and most of `.entity`;
+- **files the index doesn't read:** `.utility`, `.upg`, and most of `.entity` and `.enumeration`;
 - **state machine events:** a client's `call Release()` on an entity's state event isn't
   linked yet ([#6](https://github.com/phbronson999/ifs-dependency-map/issues/6));
 - **anything changed since the last `init`:** `ifsdep-ai status` says what changed.
