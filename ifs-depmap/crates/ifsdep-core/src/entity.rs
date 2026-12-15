@@ -31,6 +31,10 @@ pub struct Attribute {
     /// aren't the usual `Get_<Attr>` / `Get_<Attr>_Db`.
     pub get_method: Option<String>,
     pub get_method_db: Option<String>,
+    /// `DB_COLUMN_NAME` / `DB_VIEW_COLUMN_NAME`, upper-cased: its table and view column when
+    /// they aren't named after the attribute.
+    pub column: Option<String>,
+    pub view_column: Option<String>,
 }
 
 const ATTRIBUTE_CODEGEN: &str = "ENTITY/ATTRIBUTES/ATTRIBUTE/CODE_GENERATION_PROPERTIES/CODE_GENERATION_PROPERTIES/";
@@ -98,6 +102,11 @@ pub struct ParsedEntity {
     pub package: Option<String>,
     /// `BASED_ON`: the entity whose attributes this one shares (its getters are generated here too).
     pub based_on: Option<String>,
+    /// `DB_OBJSTATE_STYLE`, upper-cased, when it's a column name: the table column that holds
+    /// the state instead of ROWSTATE.
+    pub objstate_column: Option<String>,
+    /// `EXTEND`: the entity whose attributes (and key) this one's table and view also have.
+    pub extends: Option<String>,
 }
 
 const CODEGEN: &str = "ENTITY/CODE_GENERATION_PROPERTIES/CODE_GENERATION_PROPERTIES/";
@@ -160,6 +169,7 @@ pub fn parse(text: &str) -> ParsedEntity {
             "ENTITY/COMPONENT" | "ENUMERATION/COMPONENT" => out.component = Some(value.to_ascii_uppercase()),
             "ENTITY/LAYER" | "ENUMERATION/LAYER" => out.layer = Some(value),
             "ENTITY/BASED_ON" => out.based_on = Some(value),
+            "ENTITY/EXTEND" => out.extends = Some(value),
             "ENUMERATION/SUBSETS/SUBSET/NAME" => {
                 if let Some(s) = out.subsets.last_mut() {
                     *s = value;
@@ -263,6 +273,8 @@ pub fn parse(text: &str) -> ParsedEntity {
                         "EXCLUDE_GET_METHOD" => a.exclude_get = value.eq_ignore_ascii_case("true"),
                         "DB_GET_METHOD_NAME" => a.get_method = Some(value),
                         "DB_GET_METHOD_NAME_DB" => a.get_method_db = Some(value),
+                        "DB_COLUMN_NAME" => a.column = Some(value.to_ascii_uppercase()),
+                        "DB_VIEW_COLUMN_NAME" => a.view_column = Some(value.to_ascii_uppercase()),
                         _ => {}
                     }
                 }
@@ -278,6 +290,9 @@ pub fn parse(text: &str) -> ParsedEntity {
                 Some("DB_TABLE_NAME") => out.table = Some((value.to_ascii_uppercase(), line)),
                 Some("DB_VIEW_NAME") => out.view = Some((value.to_ascii_uppercase(), line)),
                 Some("DB_IMPLEMENTATION") => out.implementation = Some(value),
+                Some("DB_OBJSTATE_STYLE") if value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
+                    out.objstate_column = Some(value.to_ascii_uppercase())
+                }
                 _ => {}
             },
         }
@@ -431,7 +446,7 @@ mod tests {
     }
 }
 
-crate::codec_struct!(Attribute { name, line, derived, enumeration, datatype, enumeration_name, length, public, exclude_get, key, implementation, get_method, get_method_db });
+crate::codec_struct!(Attribute { name, line, derived, enumeration, datatype, enumeration_name, length, public, exclude_get, key, implementation, get_method, get_method_db, column, view_column });
 crate::codec_struct!(UseDefinition { column, alias, line });
 crate::codec_struct!(Association { name, line, to_entity, on, uses });
-crate::codec_struct!(ParsedEntity { attributes, associations, name, component, layer, table, view, implementation, events, states, values, subsets, package, based_on });
+crate::codec_struct!(ParsedEntity { attributes, associations, name, component, layer, table, view, implementation, events, states, values, subsets, package, based_on, objstate_column, extends });

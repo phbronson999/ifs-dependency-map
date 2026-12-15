@@ -30,6 +30,10 @@
          <DATATYPE>TEXT</DATATYPE>
          <LENGTH>25</LENGTH>
       </ATTRIBUTE>
+      <ATTRIBUTE>
+         <NAME>Contract</NAME>
+         <DATATYPE>TEXT</DATATYPE>
+      </ATTRIBUTE>
    </ATTRIBUTES>
    <STATES>
       <STATE>
