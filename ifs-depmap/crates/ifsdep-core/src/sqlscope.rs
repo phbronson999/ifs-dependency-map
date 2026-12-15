@@ -18,6 +18,17 @@ pub struct Block {
     /// Unprefixed names, upper-cased, with their lines. Includes some that are not columns
     /// (functions without arguments, PL/SQL names); callers match them against column names.
     pub refs: Vec<(String, usize)>,
+    /// `prefix.column` names whose prefix is an alias (or unaliased name) in this block's
+    /// FROM, upper-cased: (prefix, column, line). A prefix from an enclosing block's FROM
+    /// (a correlated subquery) is recorded there.
+    pub qualified: Vec<(String, String, usize)>,
+}
+
+impl Block {
+    /// The FROM item a prefix names: its alias, or its name when it has no alias.
+    pub fn item(&self, prefix: &str) -> Option<&FromItem> {
+        self.from.iter().find(|f| f.alias.as_deref().map_or(f.name == prefix, |a| a == prefix))
+    }
 }
 
 /// Blanks comments and the contents of string literals, keeping the quotes, so that
@@ -140,11 +151,19 @@ pub fn blocks(cleaned: &str) -> Vec<Block> {
     let mut stack: Vec<Open> = Vec::new();
     let mut depth = 0i32;
     let mut sibling: Option<(i32, Vec<String>)> = None;
+    // `WITH name AS (...)`: names the statement's FROM lists can use, with columns the index doesn't know.
+    let mut ctes: Vec<String> = Vec::new();
     let up = |t: &str| t.to_ascii_uppercase();
     let close = |stack: &mut Vec<Open>, out: &mut Vec<Block>| {
         let o = stack.pop().unwrap();
         let mut b = o.block;
         b.refs.retain(|(r, _)| !o.aliases.contains(r));
+        // A prefix this block's FROM doesn't have belongs to an enclosing block.
+        let (own, outer): (Vec<_>, Vec<_>) = std::mem::take(&mut b.qualified).into_iter().partition(|(p, _, _)| b.item(p).is_some());
+        b.qualified = own;
+        if let Some(parent) = stack.last_mut() {
+            parent.block.qualified.extend(outer);
+        }
         out.push(b);
     };
     for i in 0..toks.len() {
@@ -164,6 +183,7 @@ pub fn blocks(cleaned: &str) -> Vec<Block> {
                     close(&mut stack, &mut out);
                 }
                 depth = 0;
+                ctes.clear();
             }
             Tok::Punct(',') => {
                 if let Some(o) = stack.last_mut() {
@@ -176,6 +196,10 @@ pub fn blocks(cleaned: &str) -> Vec<Block> {
             Tok::Punct(_) => {}
             Tok::Name(t) => {
                 let u = up(t);
+                let cte = matches!(prev, Some(Tok::Name(w)) if w.eq_ignore_ascii_case("WITH")) || prev == Some(Tok::Punct(','));
+                if cte && matches!(next, Some(Tok::Name(w)) if w.eq_ignore_ascii_case("AS")) && toks.get(i + 2).map(|t| t.0) == Some(Tok::Punct('(')) {
+                    ctes.push(u.clone());
+                }
                 if u == "SELECT" {
                     // A subquery directly in a FROM list is an item with unknown columns.
                     if let Some(o) = stack.last_mut() {
@@ -233,7 +257,9 @@ pub fn blocks(cleaned: &str) -> Vec<Block> {
                             if next == Some(Tok::Punct('.')) {
                                 continue;
                             }
-                            let name = if u == "TABLE" || u == "LATERAL" || next == Some(Tok::Punct('(')) { String::new() } else { u };
+                            // `owner.name` in another schema (not `&AO.`) is a relation the index doesn't define.
+                            let other_schema = prev == Some(Tok::Punct('.')) && !(i >= 3 && toks[i - 3].0 == Tok::Punct('&'));
+                            let name = if u == "TABLE" || u == "LATERAL" || next == Some(Tok::Punct('(')) || other_schema || ctes.contains(&u) { String::new() } else { u };
                             o.block.from.push(FromItem { name, alias: None, line });
                             o.expect_relation = false;
                             o.alias_slot = true;
@@ -246,6 +272,14 @@ pub fn blocks(cleaned: &str) -> Vec<Block> {
                     }
                     State::From => {}
                     State::List | State::Cond => {
+                        // `prefix.column`, not `a.b.c`, a call, or `&AO.x`.
+                        if prev == Some(Tok::Punct('.')) && next != Some(Tok::Punct('(')) && next != Some(Tok::Punct('.')) && i >= 2 {
+                            if let (Tok::Name(p), before) = (toks[i - 2].0, i.checked_sub(3).map(|k| toks[k].0)) {
+                                if !matches!(before, Some(Tok::Punct('.' | '&' | ':'))) {
+                                    o.block.qualified.push((up(p), u.clone(), line));
+                                }
+                            }
+                        }
                         let qualified = prev == Some(Tok::Punct('.')) || next == Some(Tok::Punct('.'));
                         let call = next == Some(Tok::Punct('('));
                         let bind = matches!(prev, Some(Tok::Punct(':' | '&')));
@@ -363,7 +397,16 @@ pub fn select_items(prepared: &str) -> Vec<SelectItem> {
 /// it names. None when the list has `*` or an unnamed expression.
 pub fn select_columns(cleaned: &str) -> Option<Vec<String>> {
     let toks = tokens(cleaned);
-    let start = toks.iter().position(|(t, _)| matches!(t, Tok::Name(n) if n.eq_ignore_ascii_case("SELECT")))?;
+    // The first SELECT outside parentheses: `WITH x AS (SELECT ...)` comes before it.
+    let mut d = 0;
+    let start = toks.iter().position(|(t, _)| {
+        match t {
+            Tok::Punct('(') => d += 1,
+            Tok::Punct(')') => d -= 1,
+            _ => {}
+        }
+        d == 0 && matches!(t, Tok::Name(n) if n.eq_ignore_ascii_case("SELECT"))
+    })?;
     let mut items: Vec<Vec<Tok>> = vec![Vec::new()];
     let mut depth = 0;
     for &(t, _) in &toks[start + 1..] {
@@ -399,6 +442,11 @@ mod tests {
 
     #[test]
     fn blocks_with_their_from_lists_and_unprefixed_names() {
+        let ext = blocks(&prepare("SELECT j.owner FROM sys.dba_scheduler_jobs j, &AO.batch_sys_tab b;"));
+        let names: Vec<&str> = ext[0].from.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["", "BATCH_SYS_TAB"], "another schema's relation has no name");
+        let with = blocks(&prepare("WITH company AS (SELECT c.company, 1 plan_id FROM company_tab c) SELECT x.plan_id FROM company x;"));
+        assert_eq!(with.last().unwrap().from[0].name, "", "a WITH name is not the view of the same name");
         let src = "CURSOR c IS\n   SELECT cia.customer_id party_id, state, NVL(city, 'x') city_name, ci.name AS cname\n\
                    FROM &AO.customer_info ci, customer_info_address cia\n\
                    WHERE cia.customer_id = ci.customer_id AND country = country_\n\
@@ -422,6 +470,13 @@ mod tests {
         assert_eq!(refs(&b[2]), ["STATE"]);
         assert!(b[3].from.is_empty(), "dual is not a relation with columns");
         assert_eq!(refs(&b[3]), ["X"]);
+        // Prefixed names go to the block whose FROM has the prefix: ci.customer_id in the
+        // EXISTS subquery is the outer block's.
+        let q = |b: &Block| b.qualified.iter().map(|(p, c, l)| format!("{p}.{c}:{l}")).collect::<Vec<_>>();
+        assert_eq!(q(&b[0]), ["T.CUSTOMER_ID:5"]);
+        assert_eq!(q(&b[1]), ["CIA.CUSTOMER_ID:2", "CI.NAME:2", "CIA.CUSTOMER_ID:4", "CI.CUSTOMER_ID:4", "CI.CUSTOMER_ID:5"]);
+        assert_eq!(q(&b[2]), ["S.SUPPLIER_ID:7", "SA.SUPPLIER_ID:7", "S.SUPPLIER_ID:7"]);
+        assert_eq!(b[1].item("CI").map(|f| f.name.as_str()), Some("CUSTOMER_INFO"));
     }
 
     #[test]
@@ -450,6 +505,7 @@ mod tests {
         );
         assert_eq!(cols("VIEW v IS SELECT a.* FROM a_tab a;"), None);
         assert_eq!(cols("VIEW v IS SELECT NVL(x, 0) FROM a_tab;"), None);
+        assert_eq!(cols("VIEW v IS WITH t AS (SELECT 1 one FROM dual) SELECT a.order_no FROM a_tab a, t;"), Some(vec!["ORDER_NO".into()]));
     }
 }
 

@@ -106,7 +106,7 @@ pub struct RootFiles {
 const CACHE_CHUNK: usize = 1024;
 
 /// Identifies the build that wrote a cache: a cache is only read back by the same build.
-const CACHE_MAGIC: &str = concat!("ifsdep core cache ", env!("CARGO_PKG_VERSION"), " 3");
+const CACHE_MAGIC: &str = concat!("ifsdep core cache ", env!("CARGO_PKG_VERSION"), " 5");
 
 impl RootFiles {
     pub fn root(&self) -> &str {
@@ -1259,6 +1259,13 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
         Parsed::Entity(e) => e,
         _ => unreachable!("only entity files are grouped"),
     };
+    // The entity whose columns another one also has: BASED_ON (a subtype) or EXTEND.
+    let inherits = |f: usize| ent(f).based_on.clone().or_else(|| ent(f).extends.clone());
+    // Entities other entities are based on: parents of subtypes.
+    let parents: HashSet<String> = entities
+        .iter()
+        .flat_map(|(lu, files)| files.iter().filter_map(move |&f| inherits(f).map(|b| b.to_ascii_uppercase()).filter(|b| b != lu)))
+        .collect();
     for files in entities.values() {
         // An abstract LU has no generated table; its view is written in a .views file. The
         // property is a comma-separated list (`micro-cache-array,make-company-abstract` is not abstract).
@@ -1294,13 +1301,7 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
             for a in ent(f).attributes.iter().filter(|a| !a.name.is_empty()) {
                 let col = column(&a.name);
                 let source = analyze::ColumnSource { file: f, line: a.line, what: format!("attribute {} of {lu}", a.name) };
-                let mut on = vec![(view.clone(), col.clone())];
-                if a.enumeration {
-                    on.push((view.clone(), format!("{col}_DB")));
-                }
-                if !a.derived {
-                    on.push((table.clone(), col.clone()));
-                }
+                let on = attribute_columns(a, &view, &table);
                 let added = idx.files[f].root == Layer::Cust && !core_cols.contains(&col);
                 for (rel, c) in on {
                     cols.known.entry(rel.clone()).or_default().entry(c.clone()).or_insert_with(|| source.clone());
@@ -1310,7 +1311,46 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
                 }
             }
         }
+        // A subtype inherits the attributes of the entity it's based on (often abstract).
+        let mut parent = files.iter().find_map(|&f| inherits(f)).filter(|b| !b.eq_ignore_ascii_case(&lu));
+        let mut hops = 0;
+        let mut states = files.iter().any(|&f| !ent(f).states.is_empty());
+        while let Some(p) = parent.take() {
+            hops += 1;
+            let Some(pfiles) = entities.get(&p.to_ascii_uppercase()).filter(|_| hops <= 4) else { break };
+            for &f in pfiles {
+                for a in ent(f).attributes.iter().filter(|a| !a.name.is_empty()) {
+                    let source = analyze::ColumnSource { file: f, line: a.line, what: format!("attribute {} of {p}", a.name) };
+                    for (rel, c) in attribute_columns(a, &view, &table) {
+                        cols.known.entry(rel).or_default().entry(c).or_insert_with(|| source.clone());
+                    }
+                }
+            }
+            states |= pfiles.iter().any(|&f| !ent(f).states.is_empty());
+            parent = pfiles.iter().find_map(|&f| inherits(f)).filter(|b| !b.eq_ignore_ascii_case(&p));
+        }
+        // The columns every generated table and view has; the state ones with a state machine.
+        let generated = analyze::ColumnSource { file: base, line: lu_line, what: format!("generated column of {lu}") };
+        let mut standard = vec![(&view, "OBJID"), (&view, "OBJVERSION"), (&view, "OBJKEY"), (&table, "ROWVERSION"), (&table, "ROWKEY")];
+        let objstate = files.iter().find_map(|&f| ent(f).objstate_column.clone()).unwrap_or_else(|| "ROWSTATE".into());
+        if states {
+            standard.extend([(&view, "OBJSTATE"), (&view, "OBJEVENTS"), (&view, "STATE"), (&table, objstate.as_str())]);
+        }
+        // A subtype shares its parent's table; rows are told apart by ROWTYPE (OBJTYPE in the view).
+        if parents.contains(&lu.to_ascii_uppercase()) || files.iter().any(|&f| inherits(f).is_some_and(|b| !b.eq_ignore_ascii_case(&lu))) {
+            standard.extend([(&table, "ROWTYPE"), (&view, "OBJTYPE")]);
+        }
+        for (rel, c) in standard {
+            cols.known.entry(rel.clone()).or_default().entry(c.to_string()).or_insert_with(|| generated.clone());
+        }
+        cols.complete.insert(view.clone());
+        // A table override without _TAB is an existing relation (DBA_SCHEDULER_JOBS), not generated.
+        if table.ends_with("_TAB") {
+            cols.complete.insert(table.clone());
+        }
     }
+    // A relation with a definition whose columns aren't listed (`SELECT *`) isn't complete.
+    let mut partial: HashSet<String> = HashSet::new();
     let mut core_view_cols: HashMap<String, HashSet<String>> = HashMap::new();
     for fi in (0..idx.files.len()).filter(|&fi| idx.files[fi].root == Layer::Core) {
         if let Parsed::Db(d) = &parsed[fi] {
@@ -1324,6 +1364,12 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
     for fi in 0..idx.files.len() {
         let Parsed::Db(d) = &parsed[fi] else { continue };
         let layer = idx.files[fi].root;
+        for (t, added) in &d.altered {
+            let known = cols.known.entry(t.clone()).or_default();
+            for c in added {
+                known.entry(c.clone()).or_insert_with(|| analyze::ColumnSource { file: fi, line: 1, what: format!("column {c} added to {t}") });
+            }
+        }
         for t in &d.tables {
             let how = if t.temporary { "temporary table" } else { "table" };
             rel_defs.push((rel_id(&t.name), RelationDef { file: fi, line: t.line, how: how.into() }));
@@ -1338,6 +1384,11 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
             rel_defs.push((vid.clone(), RelationDef { file: fi, line: v.line, how }));
             // A Cust @Override of a Core view adds the columns Core's version doesn't have.
             let core_cols = core_view_cols.get(&v.name);
+            if v.columns.is_some() {
+                cols.complete.insert(v.name.clone());
+            } else {
+                partial.insert(v.name.clone());
+            }
             for c in v.columns.iter().flatten() {
                 let source = analyze::ColumnSource { file: fi, line: v.line, what: format!("column {c} of view {}", v.name) };
                 cols.known.entry(v.name.clone()).or_default().entry(c.clone()).or_insert_with(|| source.clone());
@@ -1386,6 +1437,7 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
             );
         }
     }
+    cols.complete.retain(|r| !partial.contains(r));
     idx.edges = edges;
     for (id, d) in rel_defs {
         let r = &mut relations[id_index(&id)];
@@ -1593,6 +1645,22 @@ const STATE_TEMPLATE: &[&str] = &[
     "ENUMERATE_STATES_DB__",
 ];
 
+/// The view and table columns an entity attribute becomes: its view column (and `<COL>_DB` for
+/// an enumeration or lookup), and its table column unless it's derived. `DB_VIEW_COLUMN_NAME`
+/// and `DB_COLUMN_NAME` rename them.
+fn attribute_columns(a: &crate::entity::Attribute, view: &str, table: &str) -> Vec<(String, String)> {
+    let snake = plsql::snake_name(&a.name).to_ascii_uppercase();
+    let view_col = a.view_column.clone().unwrap_or_else(|| snake.clone());
+    let mut on = vec![(view.to_string(), view_col.clone())];
+    if a.enumeration || a.datatype.as_deref().is_some_and(|d| d.eq_ignore_ascii_case("LOOKUP")) {
+        on.push((view.to_string(), format!("{view_col}_DB")));
+    }
+    if !a.derived {
+        on.push((table.to_string(), a.column.clone().unwrap_or(snake)));
+    }
+    on
+}
+
 /// Edit distance, case-insensitive, for "did you mean".
 fn distance(a: &str, b: &str) -> usize {
     let a: Vec<u8> = a.bytes().map(|c| c.to_ascii_uppercase()).collect();
@@ -1609,7 +1677,7 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// The closest of `names` to `wanted`, if it's close enough to be a likely typo.
-fn closest(wanted: &str, names: impl Iterator<Item = String>) -> Option<String> {
+pub(crate) fn closest(wanted: &str, names: impl Iterator<Item = String>) -> Option<String> {
     let limit = (wanted.len() / 4).clamp(1, 4);
     names
         .map(|n| (distance(wanted, &n), n))

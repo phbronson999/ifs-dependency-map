@@ -13,6 +13,8 @@
 //! - LAYER_MISMATCH: a file in the wrong folder for its declared layer.
 //! - COLUMN_AMBIGUOUS: a column Cust adds to a view or table makes an unprefixed column
 //!   name in a query ambiguous, because another relation in the same FROM has it too.
+//! - UNRESOLVED_COLUMN: `alias.column` in a query, where the alias is a view or table whose
+//!   columns are all known and none of them is that column.
 
 use crate::build::kind_group;
 use crate::graph::tarjan_scc;
@@ -37,6 +39,9 @@ pub struct Columns {
     pub known: HashMap<String, HashMap<String, ColumnSource>>,
     /// Relation → the columns Cust adds that Core's definition of it doesn't have.
     pub added: HashMap<String, Vec<(String, ColumnSource)>>,
+    /// Relations whose every definition lists its columns (generated entity views and tables,
+    /// `.views` with a plain select list, tables), so a column `known` lacks doesn't exist.
+    pub complete: HashSet<String>,
 }
 
 pub fn run(idx: &Index, cols: &Columns) -> Vec<Finding> {
@@ -51,6 +56,7 @@ pub fn run(idx: &Index, cols: &Columns) -> Vec<Finding> {
         Box::new(|out| dynamic_annotations(idx, out)),
         Box::new(|out| layers(idx, out)),
         Box::new(|out| ambiguous_columns(idx, cols, &mut Source::default(), out)),
+        Box::new(|out| unresolved_columns(idx, cols, out)),
     ];
     std::thread::scope(|s| {
         let running: Vec<_> = rules
@@ -167,6 +173,76 @@ fn ambiguous_columns(idx: &Index, cols: &Columns, src: &mut Source, out: &mut Ve
                 }
             }
         }
+    }
+}
+
+/// Columns every relation has.
+const PSEUDO_COLUMNS: &[&str] = &["ROWID", "ROWNUM", "ORA_ROWSCN", "COLUMN_VALUE", "OBJECT_VALUE", "NEXTVAL", "CURRVAL"];
+
+/// `alias.column` where the alias is a relation with a complete column list that lacks the
+/// column. Oracle reports it (ORA-00904) when the package or view is deployed.
+fn unresolved_columns(idx: &Index, cols: &Columns, out: &mut Vec<Finding>) {
+    if cols.complete.is_empty() {
+        return;
+    }
+    let files: Vec<usize> = (0..idx.files.len())
+        .filter(|&fi| matches!(idx.files[fi].kind, FileKind::Plsql | FileKind::Plsvc | FileKind::Views))
+        .collect();
+    // (file, line, prefix, relation, column), found in parallel and kept in file order.
+    let found = crate::par::map(&files, &|| true, &|_, &fi| {
+        let Ok(bytes) = std::fs::read(&idx.files[fi].abs_path) else { return Vec::new() };
+        let text = sqlscope::prepare(&String::from_utf8_lossy(&bytes));
+        let mut hits = Vec::new();
+        for b in sqlscope::blocks(&text) {
+            for (prefix, col, line) in &b.qualified {
+                if PSEUDO_COLUMNS.contains(&col.as_str()) {
+                    continue;
+                }
+                // Two relations can share an alias; Oracle takes the one with the column.
+                let items: Vec<&sqlscope::FromItem> =
+                    b.from.iter().filter(|f| f.alias.as_deref().map_or(f.name == *prefix, |a| a == prefix)).collect();
+                let unknown = |f: &&sqlscope::FromItem| !cols.complete.contains(&f.name) || cols.known.get(&f.name).is_some_and(|m| m.contains_key(col));
+                if items.is_empty() || items.iter().any(unknown) {
+                    continue;
+                }
+                hits.push((fi, *line, prefix.clone(), items[0].name.clone(), col.clone()));
+            }
+        }
+        hits
+    });
+    let rel_id: HashMap<&str, &str> = idx.relations.iter().map(|r| (r.name.as_str(), r.id.as_str())).collect();
+    let mut seen: HashSet<(usize, usize, String, String)> = HashSet::new();
+    for (fi, line, prefix, rel, col) in found.into_iter().flatten().flatten() {
+        if !seen.insert((fi, line, prefix.clone(), col.clone())) {
+            continue;
+        }
+        let (p, c) = (prefix.to_ascii_lowercase(), col.to_ascii_lowercase());
+        let close = cols.known.get(&rel).and_then(|m| crate::build::closest(&col, m.keys().cloned())).map(|n| n.to_ascii_lowercase());
+        let mut f = finding(
+            Severity::Warning,
+            "UNRESOLVED_COLUMN",
+            format!("{p}.{c} not found"),
+            format!(
+                "{}:{line} uses {p}.{c}, but {p} is {rel}, which has no column {col} in either indexed folder. Oracle will report it (ORA-00904: invalid identifier) when this is deployed.",
+                idx.files[fi].rel_path
+            ),
+        );
+        f.location = Some(Location { file: fi, line });
+        if let Some(id) = rel_id.get(rel.as_str()) {
+            f.nodes.push(id.to_string());
+        }
+        if let Some(o) = idx.objects.iter().filter(|o| o.file == fi && o.line <= line).max_by_key(|o| o.line) {
+            f.nodes.push(o.id.clone());
+        }
+        f.suggestion = Some(Suggestion {
+            summary: match close {
+                Some(n) => format!("Did you mean {p}.{n}?"),
+                None => format!("Check the name against {rel}'s columns."),
+            },
+            snippet: None,
+            target: None,
+        });
+        out.push(f);
     }
 }
 

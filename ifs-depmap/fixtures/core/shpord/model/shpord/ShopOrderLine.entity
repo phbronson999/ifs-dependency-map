@@ -16,5 +16,14 @@
          <NAME>Priority</NAME>
          <DATATYPE>NUMBER</DATATYPE>
       </ATTRIBUTE>
+      <ATTRIBUTE>
+         <NAME>OrderNo</NAME>
+         <IS_PRIMARY_KEY>1</IS_PRIMARY_KEY>
+         <DATATYPE>TEXT</DATATYPE>
+      </ATTRIBUTE>
+      <ATTRIBUTE>
+         <NAME>PartNo</NAME>
+         <DATATYPE>TEXT</DATATYPE>
+      </ATTRIBUTE>
    </ATTRIBUTES>
 </ENTITY>

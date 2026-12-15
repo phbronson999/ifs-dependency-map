@@ -430,9 +430,33 @@ fn packages_renamed_by_db_package_name() {
 }
 
 #[test]
+fn unresolved_columns_are_only_the_misspelled_and_unstored_ones() {
+    let idx = fixtures();
+    let mut got: Vec<(usize, String, Option<String>)> = findings(&idx, "UNRESOLVED_COLUMN")
+        .iter()
+        .map(|f| {
+            let loc = f.location.as_ref().unwrap();
+            assert!(idx.files[loc.file].rel_path.ends_with("TiShopOrderCalls-Cust.plsql"));
+            assert!(f.involves_cust);
+            (loc.line, f.title.clone(), f.suggestion.as_ref().map(|s| s.summary.clone()))
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            // A typo of a Core attribute's column.
+            (65, "so.need_dat not found".into(), Some("Did you mean so.need_date?".into())),
+            // Priority is a derived Cust attribute: a column of the view, not of the table.
+            (68, "t.priority not found".into(), Some("Check the name against SHOP_ORDER_TAB's columns.".into())),
+        ]
+    );
+}
+
+#[test]
 fn total_findings_are_exactly_the_planted_ones() {
     let idx = fixtures();
-    assert_eq!(idx.findings.len(), 25);
+    assert_eq!(idx.findings.len(), 27);
 }
 
 #[test]

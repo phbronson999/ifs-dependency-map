@@ -27,7 +27,12 @@ pub struct ParsedDb {
     pub layer: Option<String>,
     pub views: Vec<ViewDef>,
     pub tables: Vec<TableDef>,
+    /// Columns a block adds to an existing table (`Set_Table_Column` + `Alter_Table`), upper-cased.
+    pub altered: Altered,
 }
+
+/// Table → the columns a block adds to it.
+pub type Altered = Vec<(String, Vec<String>)>;
 
 /// `TABLE x IS (...)`, also `TEMPORARY TABLE` and `INDEX ORGANIZED TABLE`.
 #[derive(Debug, Clone, PartialEq)]
@@ -164,11 +169,13 @@ pub fn parse(text: &str) -> ParsedDb {
             .map(|b| b.from.into_iter().map(|mut f| { f.line += shift; f }).collect())
             .unwrap_or_default();
     }
-    for t in created_tables(text) {
+    let (created, altered) = created_tables(text);
+    for t in created {
         if !out.tables.iter().any(|d| d.name == t.name) {
             out.tables.push(t);
         }
     }
+    out.altered = altered;
 
     let in_view = |line: usize| spans.iter().find(|&&(_, a, b)| a <= line && line <= b).map(|&(vi, _, _)| vi);
     for (rel, line) in plsql::relations(&cleaned) {
@@ -191,10 +198,13 @@ pub fn parse(text: &str) -> ParsedDb {
 /// - `table_name_ VARCHAR2(30) := 'X_TAB';` in a block that goes on to create a table,
 /// - `Create_Temporary_Table('X_TMP_TAB', ...)`: a create-table call whose first argument is the name,
 /// - `'CREATE [GLOBAL TEMPORARY] TABLE x (...)'` passed to EXECUTE IMMEDIATE.
-fn created_tables(text: &str) -> Vec<TableDef> {
+///
+/// Also the columns blocks add to existing tables with `Alter_Table`.
+fn created_tables(text: &str) -> (Vec<TableDef>, Altered) {
     let upper = blank_comments(text).to_ascii_uppercase();
     let lines: Vec<&str> = upper.lines().collect();
     let mut out: Vec<TableDef> = Vec::new();
+    let mut altered: Altered = Vec::new();
     let mut add = |name: String, line: usize, temporary: bool, columns: Vec<String>, types: Vec<(String, String)>| {
         if !name.is_empty() && !out.iter().any(|t| t.name == name) {
             out.push(TableDef { name, line, temporary, columns, types });
@@ -212,17 +222,19 @@ fn created_tables(text: &str) -> Vec<TableDef> {
                         // The block, up to its END;, must create a table.
                         let end = (i..lines.len()).find(|&j| lines[j].trim_start().starts_with("END;")).unwrap_or(lines.len() - 1);
                         let block = lines[i..=end].join(" ");
+                        // Set_Table_Column(columns_, 'ORDER_NO', ...) names the columns.
+                        // Set_Table_Column(columns_, 'ORDER_NO', 'VARCHAR2(12)', 'N'): name and type.
+                        let calls: Vec<&str> = block.split("SET_TABLE_COLUMN").skip(1).collect();
+                        let arg = |s: &str, n: usize| -> Option<String> {
+                            let a = s.trim_start().strip_prefix('(')?.split(',').nth(n)?.trim().strip_prefix('\'')?;
+                            Some(a[..a.find('\'')?].to_string())
+                        };
+                        let columns: Vec<String> = calls.iter().filter_map(|s| arg(s, 1).filter(|n| !n.is_empty() && n.chars().all(is_name_char))).collect();
                         if let Some(temporary) = creates_table(&block) {
-                            // Set_Table_Column(columns_, 'ORDER_NO', ...) names the columns.
-                            // Set_Table_Column(columns_, 'ORDER_NO', 'VARCHAR2(12)', 'N'): name and type.
-                            let calls: Vec<&str> = block.split("SET_TABLE_COLUMN").skip(1).collect();
-                            let arg = |s: &str, n: usize| -> Option<String> {
-                                let a = s.trim_start().strip_prefix('(')?.split(',').nth(n)?.trim().strip_prefix('\'')?;
-                                Some(a[..a.find('\'')?].to_string())
-                            };
-                            let columns = calls.iter().filter_map(|s| arg(s, 1).filter(|n| !n.is_empty() && n.chars().all(is_name_char))).collect();
                             let types = calls.iter().filter_map(|s| Some((arg(s, 1)?, arg(s, 2)?))).filter(|(_, t)| !t.is_empty()).collect();
                             add(name, i + 1, temporary, columns, types);
+                        } else if !columns.is_empty() && block.contains("ALTER_TABLE") {
+                            altered.push((name, columns));
                         }
                     }
                 }
@@ -252,7 +264,7 @@ fn created_tables(text: &str) -> Vec<TableDef> {
             }
         }
     }
-    out
+    (out, altered)
 }
 
 /// Whether upper-cased code creates a table, and if so whether a temporary one: a
@@ -403,4 +415,4 @@ mod tests {
 
 crate::codec_struct!(ViewDef { name, line, modifier, reads, calls, columns, items, from });
 crate::codec_struct!(TableDef { name, line, temporary, columns, types });
-crate::codec_struct!(ParsedDb { layer, views, tables });
+crate::codec_struct!(ParsedDb { layer, views, tables, altered });

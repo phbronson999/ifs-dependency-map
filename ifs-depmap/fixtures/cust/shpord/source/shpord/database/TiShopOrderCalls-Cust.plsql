@@ -56,3 +56,21 @@ BEGIN
    END IF;
    App_Trace_SYS.Log_Text(App_Trace_SYS.service_);
 END Ti_Renamed_Packages;
+
+-- Columns: generated ones (objstate, objid, rowkey, rowstate) and Cust ones are known;
+-- only the misspelled column and the derived one read from the table are reported.
+PROCEDURE Ti_Columns
+IS
+   CURSOR get_orders IS
+      SELECT so.order_no, so.objstate, so.objid, so.priority, t.rowkey, t.rowstate, so.need_dat
+      FROM   shop_ord so, shop_order_tab t, (SELECT 1 n FROM dual) q
+      WHERE  t.order_no = so.order_no
+      AND    t.priority > 0
+      AND    q.n = 1
+      AND    EXISTS (SELECT 1 FROM shop_order_tab x WHERE x.part_no = so.part_no);
+   CURSOR get_named IS
+      WITH shop_ord AS (SELECT 1 anything FROM dual)
+      SELECT s.anything FROM shop_ord s;
+BEGIN
+   NULL;
+END Ti_Columns;
