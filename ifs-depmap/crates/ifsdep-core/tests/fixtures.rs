@@ -44,7 +44,7 @@ fn object_in<'a>(idx: &'a Index, layer: Layer, unit: &str, name: &str) -> &'a Ob
 #[test]
 fn indexes_everything() {
     let idx = fixtures();
-    assert_eq!(idx.stats.files, 58);
+    assert_eq!(idx.stats.files, 64);
     let shpord = idx.components.iter().find(|c| c.name == "SHPORD").unwrap();
     assert_eq!(shpord.description.as_deref(), Some("Shop Order"));
     assert!(idx.notes.is_empty(), "{:?}", idx.notes);
@@ -397,14 +397,42 @@ fn unresolved_calls_are_only_the_misspelled_names() {
                 "Shop_Order_Util_API.Local_Count not found".into(),
                 Some("Check the name against Shop_Order_Util_API (`unit Shop_Order_Util_API` lists its methods).".into())
             ),
+            (55, "App_Trace_SYS.Log_Txt not found".into(), did_you_mean("App_Trace_SYS.Log_Text")),
         ]
     );
 }
 
 #[test]
+fn packages_renamed_by_db_package_name() {
+    let idx = fixtures();
+    let invoked: Vec<String> = idx
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Invokes && idx.objects.iter().any(|o| o.id == e.from && o.name == "Ti_Renamed_Packages"))
+        .map(|e| {
+            let o = idx.objects.iter().find(|o| o.id == e.to).unwrap();
+            format!("{}.{}", idx.units[id_index(&o.unit)].name, o.name)
+        })
+        .collect();
+    let mut invoked = invoked;
+    invoked.sort();
+    assert_eq!(
+        invoked,
+        [
+            "App_Trace_SYS.Log_Text",
+            "Level_0_Plan_API.Get_Count",
+            "Shop_Ord_Note_API.Clear_Note",
+            // Generated from ShopOrderNote.entity into the renamed package.
+            "Shop_Ord_Note_API.Get_Note_Text",
+        ]
+    );
+    assert!(idx.units.iter().all(|u| u.name != "App_Trace_API" && u.name != "Level0_Plan_API"));
+}
+
+#[test]
 fn total_findings_are_exactly_the_planted_ones() {
     let idx = fixtures();
-    assert_eq!(idx.findings.len(), 24);
+    assert_eq!(idx.findings.len(), 25);
 }
 
 #[test]

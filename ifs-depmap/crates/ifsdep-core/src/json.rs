@@ -128,7 +128,7 @@ json_enum!(FileKind {
     Client => "client", Projection => "projection", Fragment => "fragment",
     Plsvc => "plsvc", Plsql => "plsql", DeployIni => "deployini",
     Entity => "entity", Views => "views", Storage => "storage", Cre => "cre",
-    Enumeration => "enumeration",
+    Enumeration => "enumeration", Utility => "utility",
 });
 json_enum!(UnitKind {
     Client => "client", Projection => "projection", Fragment => "fragment",

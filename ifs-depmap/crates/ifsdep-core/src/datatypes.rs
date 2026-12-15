@@ -231,7 +231,8 @@ impl<'a> Resolver<'a> {
             let table = pick(false).unwrap_or_else(|| format!("{snake}_TAB"));
             lu_view.insert(key.clone(), view.clone());
             lu_table.insert(key.clone(), table.clone());
-            lu_of_package.entry(plsql::package_name(&lu).to_ascii_uppercase()).or_insert_with(|| key.clone());
+            let renamed = files.iter().rev().find_map(|(_, e)| e.package.as_deref());
+            lu_of_package.entry(plsql::lu_package(&lu, renamed).to_ascii_uppercase()).or_insert_with(|| key.clone());
             generated.entry(view).or_insert_with(|| (key.clone(), false));
             generated.entry(table).or_insert_with(|| (key.clone(), true));
         }
@@ -303,6 +304,12 @@ impl<'a> Resolver<'a> {
     }
 
     /// The generated method `name` of package `pkg`.
+    /// The LU's package, renamed by `DB_PACKAGE_NAME` when its entity sets it.
+    fn package_of(&self, lu: &str) -> String {
+        let renamed = self.lus.get(&lu.to_ascii_uppercase()).and_then(|files| files.iter().rev().find_map(|(_, e)| e.package.as_deref()));
+        plsql::lu_package(lu, renamed)
+    }
+
     fn generated_method(&self, pkg: &str, name: &str) -> Option<&'a Object> {
         let &u = self.packages.get(&pkg.to_ascii_uppercase())?;
         self.generated_methods.get(&(u, name.to_ascii_uppercase())).map(|&oi| &self.idx.objects[oi])
@@ -786,7 +793,7 @@ fn places(idx: &Index, r: &Resolver, callers: &HashMap<&str, Vec<&Edge>>, target
     }
     let mut must: Vec<Vec<(usize, usize, String)>> = vec![Vec::new(); targets.len()];
     let mut check: Vec<Vec<(usize, usize, String)>> = vec![Vec::new(); targets.len()];
-    let pkg = |t: &Target| plsql::package_name(&t.lu);
+    let pkg = |t: &Target| r.package_of(&t.lu);
     let getter = |t: &Target| format!("Get_{}", plsql::snake_name(&t.attr.name));
     let column = |t: &Target| plsql::snake_name(&t.attr.name).to_ascii_lowercase();
     let wanted = |t: &Target| -> String {
@@ -1049,7 +1056,7 @@ fn finding(
         )
     };
     // The generated methods that fill it.
-    let pkg = plsql::package_name(lu);
+    let pkg = r.package_of(lu);
     let gen = |name: &str| r.generated_method(&pkg, name);
     let in_get = a.public && !a.exclude_get;
     let get = if in_get { gen("Get") } else { None };
