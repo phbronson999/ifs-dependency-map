@@ -93,6 +93,9 @@ pub struct ParsedEntity {
     pub values: Vec<(String, String)>,
     /// In an `.enumeration`: its subsets (`SUBSETS/SUBSET/NAME`; `All` for the one without a name).
     pub subsets: Vec<String>,
+    /// `DB_PACKAGE_NAME` (entities and utilities): the PL/SQL package, when it isn't named after
+    /// the LU (`Level0Forecast` → `LEVEL_0_FORECAST_API`, `AppContext` → `APP_CONTEXT_SYS`).
+    pub package: Option<String>,
     /// `BASED_ON`: the entity whose attributes this one shares (its getters are generated here too).
     pub based_on: Option<String>,
 }
@@ -264,7 +267,14 @@ pub fn parse(text: &str) -> ParsedEntity {
                     }
                 }
             }
+            "UTILITY/NAME" => out.name = Some((value, line)),
+            "UTILITY/COMPONENT" => out.component = Some(value.to_ascii_uppercase()),
+            "UTILITY/LAYER" => out.layer = Some(value),
+            "UTILITY/CODE_GENERATION_PROPERTIES/CODE_GENERATION_PROPERTIES/DB_PACKAGE_NAME" => {
+                out.package = Some(value.to_ascii_uppercase())
+            }
             p => match p.strip_prefix(CODEGEN) {
+                Some("DB_PACKAGE_NAME") => out.package = Some(value.to_ascii_uppercase()),
                 Some("DB_TABLE_NAME") => out.table = Some((value.to_ascii_uppercase(), line)),
                 Some("DB_VIEW_NAME") => out.view = Some((value.to_ascii_uppercase(), line)),
                 Some("DB_IMPLEMENTATION") => out.implementation = Some(value),
@@ -302,6 +312,11 @@ mod tests {
         let events: Vec<_> = e.events.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(events, ["Set Active", "Set Hidden", "Set Blocked"]);
         assert_eq!(e.based_on.as_deref(), Some("OtherExample"));
+        let renamed = "<ENTITY><CODE_GENERATION_PROPERTIES><CODE_GENERATION_PROPERTIES><DB_PACKAGE_NAME>Ex_Api</DB_PACKAGE_NAME></CODE_GENERATION_PROPERTIES></CODE_GENERATION_PROPERTIES></ENTITY>";
+        assert_eq!(parse(renamed).package.as_deref(), Some("EX_API"));
+        let utility = "<UTILITY><CODE_GENERATION_PROPERTIES><CODE_GENERATION_PROPERTIES><DB_PACKAGE_NAME>EX_SYS</DB_PACKAGE_NAME></CODE_GENERATION_PROPERTIES></CODE_GENERATION_PROPERTIES><NAME>Ex</NAME><COMPONENT>fndbas</COMPONENT></UTILITY>";
+        let u = parse(utility);
+        assert_eq!((u.name.map(|n| n.0), u.package, u.component), (Some("Ex".into()), Some("EX_SYS".into()), Some("FNDBAS".into())));
         assert!(parse("<ENTITY><VALIDITY>DateInterval</VALIDITY></ENTITY>").states.is_empty());
 
         let enumeration = r#"<ENUMERATION>
@@ -419,4 +434,4 @@ mod tests {
 crate::codec_struct!(Attribute { name, line, derived, enumeration, datatype, enumeration_name, length, public, exclude_get, key, implementation, get_method, get_method_db });
 crate::codec_struct!(UseDefinition { column, alias, line });
 crate::codec_struct!(Association { name, line, to_entity, on, uses });
-crate::codec_struct!(ParsedEntity { attributes, associations, name, component, layer, table, view, implementation, events, states, values, subsets, based_on });
+crate::codec_struct!(ParsedEntity { attributes, associations, name, component, layer, table, view, implementation, events, states, values, subsets, package, based_on });

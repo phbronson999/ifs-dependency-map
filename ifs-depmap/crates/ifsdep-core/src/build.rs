@@ -40,6 +40,8 @@ enum Parsed {
     Entity(entity::ParsedEntity),
     /// An `.enumeration`, read by the entity parser: name, component, layer and values.
     Enumeration(entity::ParsedEntity),
+    /// A `.utility`, read by the entity parser: name, component, layer and package name.
+    Utility(entity::ParsedEntity),
 }
 
 impl crate::codec::Codec for Parsed {
@@ -69,6 +71,10 @@ impl crate::codec::Codec for Parsed {
                 5usize.enc(w);
                 p.enc(w);
             }
+            Parsed::Utility(p) => {
+                6usize.enc(w);
+                p.enc(w);
+            }
         }
     }
     fn dec(r: &mut crate::codec::Reader) -> Result<Self, String> {
@@ -80,6 +86,7 @@ impl crate::codec::Codec for Parsed {
             3 => Parsed::Db(Codec::dec(r)?),
             4 => Parsed::Entity(Codec::dec(r)?),
             5 => Parsed::Enumeration(Codec::dec(r)?),
+            6 => Parsed::Utility(Codec::dec(r)?),
             n => return Err(format!("bad parsed kind {n} in cache")),
         })
     }
@@ -99,7 +106,7 @@ pub struct RootFiles {
 const CACHE_CHUNK: usize = 1024;
 
 /// Identifies the build that wrote a cache: a cache is only read back by the same build.
-const CACHE_MAGIC: &str = concat!("ifsdep core cache ", env!("CARGO_PKG_VERSION"), " 2");
+const CACHE_MAGIC: &str = concat!("ifsdep core cache ", env!("CARGO_PKG_VERSION"), " 3");
 
 impl RootFiles {
     pub fn root(&self) -> &str {
@@ -252,6 +259,7 @@ fn parse_all(files: &[scan::Scanned], go: &(dyn Fn() -> bool + Sync), done: &(dy
             FileKind::Views | FileKind::Storage | FileKind::Cre => Parsed::Db(db::parse(&text)),
             FileKind::Entity => Parsed::Entity(entity::parse(&text)),
             FileKind::Enumeration => Parsed::Enumeration(entity::parse(&text)),
+            FileKind::Utility => Parsed::Utility(entity::parse(&text)),
         };
         Ok((p, text.lines().count()))
     };
@@ -322,7 +330,7 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
                 Parsed::Plsql(p) => (p.component.clone(), p.layer.clone()),
                 Parsed::Deploy(d) => (d.component.clone(), None),
                 Parsed::Db(d) => (None, d.layer.clone()),
-                Parsed::Entity(e) | Parsed::Enumeration(e) => (e.component.clone(), e.layer.clone()),
+                Parsed::Entity(e) | Parsed::Enumeration(e) | Parsed::Utility(e) => (e.component.clone(), e.layer.clone()),
             };
             let component = hdr_component
                 .or_else(|| s.path_component.clone())
@@ -346,6 +354,17 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
 
     check()?;
     report("Grouping files", 0, 0);
+    // Packages renamed by their model's DB_PACKAGE_NAME, by LU (upper); a Cust rename wins.
+    let mut renamed: HashMap<String, String> = HashMap::new();
+    for root in [Layer::Core, Layer::Cust] {
+        for (fi, p) in parsed.iter().enumerate() {
+            let (Parsed::Entity(e) | Parsed::Utility(e)) = p else { continue };
+            if let (Some((lu, _)), Some(pkg), true) = (&e.name, &e.package, idx.files[fi].root == root) {
+                renamed.insert(lu.to_ascii_uppercase(), pkg.clone());
+            }
+        }
+    }
+    let lu_package = |lu: &str| plsql::lu_package(lu, renamed.get(&lu.to_ascii_uppercase()).map(String::as_str));
     // 2. Group files into logical units.
     let mut unit_map: HashMap<(UnitKind, String), usize> = HashMap::new();
     for fi in 0..idx.files.len() {
@@ -363,7 +382,7 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
             }
             (Parsed::Marble(m), FileKind::Fragment) => (UnitKind::Fragment, m.name.clone().unwrap_or(base_stem)),
             (Parsed::Plsql(_), FileKind::Plsvc) => (UnitKind::Plsvc, base_stem),
-            (Parsed::Plsql(_), FileKind::Plsql) => (UnitKind::Package, plsql::package_name(&base_stem)),
+            (Parsed::Plsql(_), FileKind::Plsql) => (UnitKind::Package, lu_package(&base_stem)),
             _ => continue,
         };
         let component = f.component.clone();
@@ -461,7 +480,7 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
                     });
                 }
             }
-            Parsed::Deploy(_) | Parsed::Db(_) | Parsed::Entity(_) | Parsed::Enumeration(_) => {}
+            Parsed::Deploy(_) | Parsed::Db(_) | Parsed::Entity(_) | Parsed::Enumeration(_) | Parsed::Utility(_) => {}
         }
     }
 
@@ -511,7 +530,7 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
             files.extend(based_on.get(lu_key.as_str()).into_iter().flatten().copied());
             let Parsed::Entity(base) = &parsed[files[0]] else { continue };
             let (lu, lu_line) = base.name.clone().expect("grouped by name");
-            let Some(&pu) = unit_map.get(&(UnitKind::Package, plsql::package_name(&lu).to_ascii_uppercase())) else { continue };
+            let Some(&pu) = unit_map.get(&(UnitKind::Package, lu_package(&lu).to_ascii_uppercase())) else { continue };
             let unit_id = idx.units[pu].id.clone();
             let (states, lookup, enum_key) = entity_packages.entry(pu).or_default();
             *lookup |= base.implementation.as_deref() == Some("lookup");
@@ -699,7 +718,7 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
                     push_edge(&mut edges, e);
                 }
             }
-            Parsed::Deploy(_) | Parsed::Db(_) | Parsed::Entity(_) | Parsed::Enumeration(_) => {}
+            Parsed::Deploy(_) | Parsed::Db(_) | Parsed::Entity(_) | Parsed::Enumeration(_) | Parsed::Utility(_) => {}
         }
     }
 
@@ -1137,7 +1156,7 @@ pub fn try_index_with(opts: &IndexOptions, core: Option<RootFiles>) -> Result<In
         if fu.kind != UnitKind::Fragment {
             continue;
         }
-        let Some(&u) = unit_map.get(&(UnitKind::Package, plsql::package_name(&fu.name).to_ascii_uppercase())) else { continue };
+        let Some(&u) = unit_map.get(&(UnitKind::Package, lu_package(&fu.name).to_ascii_uppercase())) else { continue };
         let s = plsql::snake_name_grouped(&o.name).to_ascii_uppercase();
         package_names.entry(u).or_default().extend([format!("{s}_REC"), format!("{s}_ARR")]);
     }
@@ -1643,15 +1662,15 @@ fn unresolved_call_finding(idx: &Index, file: usize, line: usize, from: &str, pa
     }
 }
 
-/// `CUSTOMER_ORDER_API` → `Customer_Order_API`.
+/// `CUSTOMER_ORDER_API` → `Customer_Order_API`, `TRANSACTION_SYS` → `Transaction_SYS`.
 fn plsql_case(package: &str) -> String {
     let mut out = String::new();
     for (i, w) in package.split('_').enumerate() {
         if i > 0 {
             out.push('_');
         }
-        if w.eq_ignore_ascii_case("API") {
-            out.push_str("API");
+        if ["API", "SYS", "RPI"].iter().any(|s| w.eq_ignore_ascii_case(s)) {
+            out.push_str(&w.to_ascii_uppercase());
         } else {
             let mut c = w.chars();
             if let Some(f) = c.next() {

@@ -43,3 +43,15 @@ BEGIN
       NULL;
    END IF;
 END Ti_Misspelled;
+
+-- Packages renamed by DB_PACKAGE_NAME: the calls link, and only the misspelled one is reported.
+PROCEDURE Ti_Renamed_Packages (
+   note_id_ IN NUMBER )
+IS
+BEGIN
+   App_Trace_SYS.Log_Text(Shop_Ord_Note_API.Get_Note_Text(note_id_));
+   Shop_Ord_Note_API.Clear_Note(note_id_);
+   IF Level_0_Plan_API.Get_Count > 0 THEN
+      App_Trace_SYS.Log_Txt('done');
+   END IF;
+END Ti_Renamed_Packages;

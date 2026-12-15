@@ -117,7 +117,7 @@ fn package_decl(line: &str) -> Option<&str> {
     (!NOT_A_NAME.contains(&up.as_str())).then_some(first)
 }
 
-/// Every `Xxx_API.Method` in the line → (PACKAGE upper-cased, Method).
+/// Every `Xxx_API.Method` and `Xxx_SYS.Method` in the line → (PACKAGE upper-cased, Method).
 pub fn calls_in(line: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -129,7 +129,11 @@ pub fn calls_in(line: &str) -> Vec<(String, String)> {
         }
         let (word, end) = ident_at(line, i);
         i = end.max(i + 1);
-        if word.len() <= 4 || !word[word.len() - 4..].eq_ignore_ascii_case("_api") {
+        // `Xxx_API.Method` and `Xxx_SYS.Method` (packages renamed by DB_PACKAGE_NAME), but not
+        // `Component_X_SYS.INSTALLED`: a generated flag, not a package in any source file.
+        let suffix = if word.len() > 4 { word[word.len() - 4..].to_ascii_lowercase() } else { String::new() };
+        let component_flag = suffix == "_sys" && word.len() > 10 && word[..10].eq_ignore_ascii_case("component_");
+        if !matches!(suffix.as_str(), "_api" | "_sys") || component_flag {
             continue;
         }
         let dot = skip_ws(line, end);
@@ -669,6 +673,28 @@ pub fn package_name(stem: &str) -> String {
     format!("{}_API", snake_name(stem))
 }
 
+/// An LU's package: its model's `DB_PACKAGE_NAME` when set, spelled the IFS way
+/// (`LEVEL_0_FORECAST_API` → `Level_0_Forecast_API`, `APP_CONTEXT_SYS` → `App_Context_SYS`),
+/// else named after the LU.
+pub fn lu_package(lu: &str, renamed: Option<&str>) -> String {
+    let Some(r) = renamed else { return package_name(lu) };
+    let words: Vec<&str> = r.split('_').collect();
+    let last = words.len().saturating_sub(1);
+    words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            if i == last && matches!(w.to_ascii_uppercase().as_str(), "API" | "SYS" | "RPI") {
+                w.to_ascii_uppercase()
+            } else {
+                let mut c = w.chars();
+                c.next().map(|f| f.to_ascii_uppercase().to_string() + &c.as_str().to_ascii_lowercase()).unwrap_or_default()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
 /// `GetDefaultSite` → `Get_Default_Site` (IFS PascalCase → Snake_Case). Every capital
 /// starts a word, so acronyms split letter by letter: `JobKPI` → `Job_K_P_I`, as IFS
 /// names its packages, tables and .plsvc methods.
@@ -708,6 +734,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn calls_to_api_and_sys_packages_but_not_component_flags() {
+        let got = calls_in("IF Component_Order_SYS.INSTALLED AND Error_SYS.Check(x) THEN Shop_Order_API.Get(y); Client_SYS.Clear_Attr(a_); END IF;");
+        let got: Vec<String> = got.into_iter().map(|(p, m)| format!("{p}.{m}")).collect();
+        assert_eq!(got, ["ERROR_SYS.Check", "SHOP_ORDER_API.Get", "CLIENT_SYS.Clear_Attr"]);
+    }
+
+    #[test]
     fn package_level_declarations_but_not_method_locals() {
         let src = "layer Core;\n\n  Max_Lines CONSTANT NUMBER := 1;\nTYPE Line_Tab IS TABLE OF NUMBER;\nSUBTYPE Id IS VARCHAR2(10);\nCURSOR get_all IS SELECT 1 FROM dual;\nbad_input EXCEPTION;\ncache_ VARCHAR2(10);\n\nFUNCTION Get_It RETURN NUMBER\nIS\n   local_ NUMBER;\nBEGIN\n   IF local_ IS NULL THEN\n      NULL;\n   END IF;\n   RETURN local_;\nEND Get_It;\n\nafter_ NUMBER;\n";
         let names: Vec<_> = parse(src).decls.into_iter().map(|(n, _)| n).collect();
@@ -740,6 +773,9 @@ mod tests {
         assert_eq!(package_name("ShopOrder"), "Shop_Order_API");
         assert_eq!(package_name("ShopOrdUtil"), "Shop_Ord_Util_API");
         assert_eq!(package_name("UserAllowedSite"), "User_Allowed_Site_API");
+        assert_eq!(lu_package("Level0Forecast", Some("LEVEL_0_FORECAST_API")), "Level_0_Forecast_API");
+        assert_eq!(lu_package("AppContext", Some("APP_CONTEXT_SYS")), "App_Context_SYS");
+        assert_eq!(lu_package("ShopOrder", None), "Shop_Order_API");
         // Every capital starts a word, acronyms included.
         assert_eq!(package_name("JobKPI"), "Job_K_P_I_API");
         assert_eq!(snake_name("PAvAircraftWP"), "P_Av_Aircraft_W_P");

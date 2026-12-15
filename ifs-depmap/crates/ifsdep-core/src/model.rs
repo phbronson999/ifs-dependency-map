@@ -25,6 +25,8 @@ pub enum FileKind {
     Cre,
     /// Enumeration model (XML): its name and value names.
     Enumeration,
+    /// Utility model (XML): its name and `DB_PACKAGE_NAME`.
+    Utility,
 }
 
 impl FileKind {
@@ -44,6 +46,7 @@ impl FileKind {
             "storage" => Some(Self::Storage),
             "cre" | "cdb" => Some(Self::Cre),
             "enumeration" => Some(Self::Enumeration),
+            "utility" => Some(Self::Utility),
             _ => None,
         }
     }
@@ -355,5 +358,5 @@ pub fn id_index(id: &str) -> usize {
     id[1..].parse().unwrap_or(usize::MAX)
 }
 
-crate::codec_enum!(FileKind { Client, Projection, Fragment, Plsvc, Plsql, DeployIni, Entity, Views, Storage, Cre, Enumeration });
+crate::codec_enum!(FileKind { Client, Projection, Fragment, Plsvc, Plsql, DeployIni, Entity, Views, Storage, Cre, Enumeration, Utility });
 crate::codec_enum!(Section { Client, Projection });
