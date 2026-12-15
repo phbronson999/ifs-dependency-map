@@ -30,7 +30,7 @@ Run the queries with:
 | What would changing X affect? | `impact <name> [--depth N]` |
 | All files of a unit across Core and Cust, what Cust adds or overrides | `unit <name>` |
 | What does this PL/SQL method do, in order, by branch, and where does each call go? | `trace <Package_API.Method>` |
-| Known problems (the tool's rules) | `findings [--file <part of path>] [--unit <name>] [--rule <RULE>] [--cust]` |
+| Known problems (the tool's rules) | `findings [--file <part of path>] [--unit <name>] [--rule <RULE>] [--all]` (Cust findings; `--all` adds Core-only ones) |
 | Is the index still current? | `status` |
 
 `<name>` is `Unit.Object` (`Customer_Order_API.New__`, `CustomerOrderHandling.ReleaseCommand`),

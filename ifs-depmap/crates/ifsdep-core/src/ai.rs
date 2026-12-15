@@ -900,7 +900,6 @@ impl AiIndex {
             .findings
             .iter()
             .filter(|f| rule.is_none_or(|r| f.rule.eq_ignore_ascii_case(r)))
-            .filter(|f| !cust_only || f.involves_cust)
             .filter(|f| unit_nodes.as_ref().is_none_or(|set| f.nodes.iter().any(|n| set.contains(n))))
             .filter(|f| {
                 file.as_ref().is_none_or(|q| {
@@ -910,6 +909,11 @@ impl AiIndex {
                 })
             })
             .collect();
+        let before = fs.len();
+        if cust_only {
+            fs.retain(|f| f.involves_cust);
+        }
+        let core_only = before - fs.len();
         let rank = |s: &str| match s {
             "error" => 0,
             "warning" => 1,
@@ -917,9 +921,12 @@ impl AiIndex {
         };
         fs.sort_by_key(|f| (rank(&f.severity), !f.involves_cust, f.rule.clone()));
         let mut s = format!("{} findings\n", fs.len());
+        if core_only > 0 {
+            let _ = writeln!(s, "(Cust only: {core_only} more involve only Core code; --all shows them)");
+        }
         for (i, f) in fs.iter().enumerate() {
             if i >= o.limit {
-                let _ = writeln!(s, "\n… and {} more (narrow with --file, --unit, --rule or --cust, or use --limit)", fs.len() - i);
+                let _ = writeln!(s, "\n… and {} more (narrow with --file, --unit or --rule, or use --limit)", fs.len() - i);
                 break;
             }
             let _ = writeln!(s, "\n{} {} {}{}", f.severity.to_uppercase(), f.rule, f.title, if f.upgrade { "  (upgrade)" } else { "" });

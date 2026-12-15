@@ -17,7 +17,7 @@ const USAGE: &str = "usage:
   ifsdep-ai init --core <dir> [--cust <dir>] [--prev-core <dir>] [--workspace <dir>]
   ifsdep-ai update [--index <file>]
   ifsdep-ai find|callers|callees|impact|unit|trace <name> [--depth N] [--limit N] [--index <file>]
-  ifsdep-ai findings [--file <part of path>] [--unit <name>] [--rule <RULE>] [--cust] [--limit N] [--index <file>]
+  ifsdep-ai findings [--file <part of path>] [--unit <name>] [--rule <RULE>] [--all] [--limit N] [--index <file>]
   ifsdep-ai status [--index <file>]
 
 init writes ifsdep-ai.idx and .claude/skills/ifs-codebase/SKILL.md into the workspace
@@ -169,7 +169,7 @@ fn update(args: Vec<String>) -> ExitCode {
 fn query(cmd: &str, args: Vec<String>) -> ExitCode {
     let mut name: Option<String> = None;
     let (mut file, mut unit, mut rule, mut index_path) = (None, None, None, None);
-    let mut cust = false;
+    let mut cust = true;
     let mut opts = ai::Opts { depth: if cmd == "impact" { 6 } else { 1 }, limit: if cmd == "findings" { 30 } else { 150 } };
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -190,6 +190,7 @@ fn query(cmd: &str, args: Vec<String>) -> ExitCode {
             "--rule" => rule = it.next(),
             "--index" => index_path = it.next().map(PathBuf::from),
             "--cust" => cust = true,
+            "--all" => cust = false,
             s if !s.starts_with("--") && name.is_none() => name = Some(a),
             _ => {
                 eprintln!("unknown argument: {a}\n{USAGE}");
